@@ -22,8 +22,10 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -200,6 +202,133 @@ func TestPerListenerName_KeepsEveryNameThatWasAlreadyAdmissible(t *testing.T) {
 		}
 		if got := perListenerCertName(tgw, tc.hostname); got != tc.cert {
 			t.Errorf("perListenerCertName(%q) = %q, want %q; a changed name orders a new certificate and orphans the old Secret", tc.hostname, got, tc.cert)
+		}
+	}
+}
+
+// TestRenderWildcardCertificate_SkipsChildApexCoveredByWildcard pins the
+// dnsNames against Let's Encrypt refusing a whole order that lists a name
+// one of its wildcards covers, leaving the Gateway with no certificate.
+// A wildcard spans one label, so an apex two labels below stays listed.
+func TestRenderWildcardCertificate_SkipsChildApexCoveredByWildcard(t *testing.T) {
+	cases := []struct {
+		name        string
+		childApexes []string
+		want        []string
+	}{
+		{
+			name:        "an inheriting tenant uses the parent domain of the gateway apex",
+			childApexes: []string{"example.com"},
+			want:        []string{"*.mgmt.example.com", "example.com", "*.example.com"},
+		},
+		{
+			name:        "child one label below the parent",
+			childApexes: []string{"ci.mgmt.example.com"},
+			want:        []string{"mgmt.example.com", "*.mgmt.example.com", "*.ci.mgmt.example.com"},
+		},
+		{
+			name:        "child two labels below the parent",
+			childApexes: []string{"b.ci.mgmt.example.com"},
+			want:        []string{"mgmt.example.com", "*.mgmt.example.com", "b.ci.mgmt.example.com", "*.b.ci.mgmt.example.com"},
+		},
+		{
+			name:        "covering child wildcard sorts after the apex it covers",
+			childApexes: []string{"a.z.mgmt.example.com", "z.mgmt.example.com"},
+			want:        []string{"mgmt.example.com", "*.mgmt.example.com", "*.a.z.mgmt.example.com", "*.z.mgmt.example.com"},
+		},
+		{
+			name:        "empty apex and apex outside the parent",
+			childApexes: []string{"", "alice.example.org"},
+			want:        []string{"mgmt.example.com", "*.mgmt.example.com", "alice.example.org", "*.alice.example.org"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tgw := &gatewayv1alpha1.TenantGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "cozystack", Namespace: "tenant-management"},
+				Spec: gatewayv1alpha1.TenantGatewaySpec{
+					Apex:             "mgmt.example.com",
+					CertMode:         gatewayv1alpha1.CertModeDNS01,
+					GatewayClassName: "cilium",
+				},
+			}
+			r := &Reconciler{Scheme: newScheme(t)}
+			cert, err := r.renderWildcardCertificate(tgw, tc.childApexes)
+			if err != nil {
+				t.Fatalf("renderWildcardCertificate: %v", err)
+			}
+			if !slices.Equal(cert.Spec.DNSNames, tc.want) {
+				t.Errorf("dnsNames = %v, want %v", cert.Spec.DNSNames, tc.want)
+			}
+		})
+	}
+}
+
+func TestRenderGateway_TLSOptionsReachTerminateListenersOnly(t *testing.T) {
+	opts := map[string]string{"example.com/tls-groups": "group-a,group-b"}
+	for _, mode := range []gatewayv1alpha1.CertMode{
+		gatewayv1alpha1.CertModeHTTP01,
+		gatewayv1alpha1.CertModeDNS01,
+		gatewayv1alpha1.CertModeExistingSecret,
+	} {
+		t.Run(string(mode), func(t *testing.T) {
+			tgw := &gatewayv1alpha1.TenantGateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "cozystack", Namespace: "tenant-foo"},
+				Spec: gatewayv1alpha1.TenantGatewaySpec{
+					Apex:                   "foo.example.com",
+					CertMode:               mode,
+					GatewayClassName:       "cilium",
+					TLSOptions:             opts,
+					TLSPassthroughServices: []string{"api"},
+				},
+			}
+			if mode == gatewayv1alpha1.CertModeExistingSecret {
+				tgw.Spec.WildcardSecretRef = &corev1.LocalObjectReference{Name: "wild"}
+			}
+			r := &Reconciler{Scheme: newScheme(t)}
+			gw, err := r.renderGateway(tgw, []string{"harbor.foo.example.com"}, nil)
+			if err != nil {
+				t.Fatalf("renderGateway: %v", err)
+			}
+			terminate, passthrough := 0, 0
+			for _, l := range gw.Spec.Listeners {
+				if l.TLS == nil {
+					continue
+				}
+				switch *l.TLS.Mode {
+				case gatewayv1.TLSModeTerminate:
+					terminate++
+					if got := l.TLS.Options["example.com/tls-groups"]; got != "group-a,group-b" {
+						t.Errorf("terminate listener %s: tls option = %q", l.Name, got)
+					}
+				case gatewayv1.TLSModePassthrough:
+					passthrough++
+					if len(l.TLS.Options) != 0 {
+						t.Errorf("passthrough listener %s must not carry options, got %v", l.Name, l.TLS.Options)
+					}
+				}
+			}
+			if terminate == 0 || passthrough == 0 {
+				t.Fatalf("fixture must hold both kinds of listener, got terminate=%d passthrough=%d", terminate, passthrough)
+			}
+		})
+	}
+}
+
+func TestRenderGateway_NoTLSOptionsLeavesListenersUntouched(t *testing.T) {
+	tgw := &gatewayv1alpha1.TenantGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "cozystack", Namespace: "tenant-foo"},
+		Spec: gatewayv1alpha1.TenantGatewaySpec{
+			Apex: "foo.example.com", CertMode: gatewayv1alpha1.CertModeHTTP01, GatewayClassName: "cilium",
+		},
+	}
+	gw, err := (&Reconciler{Scheme: newScheme(t)}).renderGateway(tgw, []string{"harbor.foo.example.com"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range gw.Spec.Listeners {
+		if l.TLS != nil && l.TLS.Options != nil {
+			t.Errorf("listener %s: options must stay nil, got %v", l.Name, l.TLS.Options)
 		}
 	}
 }

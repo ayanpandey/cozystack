@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM golang:1.27@sha256:3680233e3204827fbdc66088528ae6d4b3d034f51d03a99d454f6de034888244 AS build
+FROM --platform=$BUILDPLATFORM golang:1.27@sha256:e432b43af23a9328d56a7c499be0476810aa344acbcf65fc7c455d4ff5a40602 AS build
 ARG GOPROXY
 
 ARG VERSION=v4.3.0
@@ -38,7 +38,7 @@ RUN ./hack/build-go.sh
 # release CNI_PLUGINS_VERSION was last checked against; the same test compares
 # the two.
 #
-# kube-ovn-cni-plugins-checked-against: v1.15.26
+# kube-ovn-cni-plugins-checked-against: v1.17.4
 #
 # Talos strips the same upstream release in siderolabs/talos' Dockerfile down to
 # bridge, firewall, host-local, loopback and portmap, and adds flannel from a
@@ -50,7 +50,7 @@ RUN ./hack/build-go.sh
 # CNI_PLUGINS_VERSION above -- it is about the VERSIONS matching, not about
 # which plugins exist.
 #
-# talos-cni-plugins-checked-against: v1.14.2
+# talos-cni-plugins-checked-against: v1.14.4
 ARG TARGETARCH
 ARG CNI_PLUGINS_VERSION=v1.9.1
 # SHA-256 of cni-plugins-linux-<arch>-<version>.tgz, from the release's per-asset
@@ -71,7 +71,7 @@ RUN set -eux; \
     tar -xz -C /cni-plugins-licenses -f /tmp/cni-plugins.tgz ./LICENSE; \
     rm -f /tmp/cni-plugins.tgz
 
-FROM debian:stable-slim@sha256:5bc3287b25407c965a30f38e32603dc253a3869e1b12a21ac09bfc27fd8b13ce
+FROM debian:stable-slim@sha256:eb593cf2c358cacef45ca0a424bbc7d30cfa3466265fc2662b9466a0ca6ba1c5
 LABEL org.opencontainers.image.source=https://github.com/cozystack/cozystack
 COPY --from=build /usr/src/multus-cni/bin /usr/src/multus-cni/bin
 COPY --from=build /usr/src/multus-cni/LICENSE /usr/src/multus-cni/LICENSE

@@ -8,18 +8,29 @@
 
 ## @typedef {struct} Disk - Disk configuration.
 ## @field {string} name - Disk name.
+## @maxLength 63
+## @pattern ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
 ## @x-cozystack-options {source: vmdisk}
 ## @field {string} [bus] - Disk bus type (e.g. "sata").
+## @maxLength 16
+## @pattern ^[a-z0-9]*$
 ## @field {*int} [bootOrder] - Boot priority of the disk, 1 being tried first. Unset falls back to the disk's position in `disks` (the first disk gets 1), so set it to boot from a disk other than the first, such as an attached installer or rescue ISO, without reordering the list. Effective boot orders must be unique across disks: when one disk is given a value that another takes from its position, set both.
 ## @minimum 1
 
 ## @typedef {struct} Network - Network to attach the VM to.
 ## @field {string} [name] - Network attachment name.
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
 ## @x-cozystack-options {source: network}
 
-## @typedef {struct} GPU - GPU device configuration.
-## @field {string} name - The name of the GPU resource to attach.
+## @typedef {struct} GPU - GPU configuration. Set exactly one of name and className; a list holds either only name entries or only className entries.
+## @field {string} [name] - Resource name of the GPU to request directly.
+## @maxLength 317
+## @pattern ^((([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$
 ## @x-cozystack-options {source: gpu}
+## @field {string} [className] - GPUClass to take GPUs of.
+## @x-cozystack-options {source: gpuclass}
+## @field {int} [count] - For class entries, a whole number of at least 1; omit count to use 1. All class entries of one VM together may not exceed 1024 GPUs. A raw-name entry is one GPU and ignores count; the API refuses count on it when the gpus list is written.
 
 ## @typedef {struct} Resources - Resource configuration for the virtual machine.
 ## @field {quantity} [cpu] - Number of CPU cores allocated, as a positive whole number such as `2`. Millicore or other unit-suffixed, fractional, zero, negative, above 4294967295 and quoted leading-zero values are rejected at render time, because the value becomes the VM's unsigned integer `domain.cpu.cores`.
@@ -55,10 +66,14 @@ externalAllowICMP: true
 runStrategy: Always
 
 ## @param {string} instanceType - Virtual Machine instance type. Ignored when `resources` sizes the VM, which needs whole-number cpu and sockets plus memory; the whole type is dropped then, so any dedicated CPU placement, hugepages, NUMA or realtime settings it carries go with it. While this field is set, a `resources` block that sizes only part of the VM is rejected outright instead of ignored, so complete it or clear it.
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
 ## @x-cozystack-options {source: instancetype}
 instanceType: "u1.medium"
 
 ## @param {string} instanceProfile - Virtual Machine preferences profile.
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
 ## @x-cozystack-options {source: instanceprofile}
 instanceProfile: ubuntu
 
@@ -76,7 +91,7 @@ disks: []
 ## - name: example-iso
 ##   bootOrder: 1
 
-## @param {[]Network} networks - Networks to attach the VM to.
+## @param {[]Network} networks - Networks to attach the VM to. On the cozyplane networking variant the single entry names the VirtualPrivateCloud the VM joins (at most one; the VM keeps its one pod interface), and the network cannot change after the VM is created: to move a VM, delete it and create it again, keeping its disks.
 networks: []
 ## Example:
 ## networks:
@@ -86,13 +101,21 @@ networks: []
 ## @param {[]Network} subnets - Deprecated: use networks instead.
 subnets: []
 
+## @param {string} routeTable - Name of a cozyplane RouteTable in the VM's namespace that routes the VM's traffic. Empty uses the VPC's default table. Requires the cozyplane networking variant and a VPC in `networks`.
+## @maxLength 253
+## @pattern ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$
+routeTable: ""
+
 ## @param {[]GPU} gpus - List of GPUs to attach (NVIDIA driver requires at least 4 GiB RAM).
 gpus: []
 ## Example:
 ## gpus:
-## - name: nvidia.com/GA102GL_A10
+## - className: l40s-24c
+##   count: 1
 
 ## @param {string} cpuModel - Model specifies the CPU model inside the VMI. List of available models https://github.com/libvirt/libvirt/tree/master/src/cpu_map
+## @maxLength 128
+## @pattern ^([A-Za-z0-9][-A-Za-z0-9_.+]*)?$
 cpuModel: ""
 
 ## @param {Firmware} [firmware] - Firmware and boot configuration (UEFI/BIOS selection, Secure Boot, persistent EFI NVRAM).
@@ -130,3 +153,7 @@ netplanDhcp: false
 cloudInitSeed: ""
 ## Example:
 ## cloudInitSeed: "upd1"
+
+## @param {string} schedulingClass - Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+## @maxLength 63
+schedulingClass: ""

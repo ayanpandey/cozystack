@@ -76,6 +76,18 @@
 {{- if and (not $schedulingClass) .Values.schedulingClass }}
 {{- $schedulingClass = .Values.schedulingClass }}
 {{- end }}
+
+{{/*
+  Classes an application may pick in place of the tenant class. A parent that
+  constrains placement passes its list down unchanged, so a child tenant
+  cannot allow what its parent does not.
+*/}}
+{{- $allowedSchedulingClasses := .Values.allowedSchedulingClasses | default list }}
+{{- if or $parentNamespace.schedulingClass $parentNamespace.allowedSchedulingClasses }}
+{{- $allowedSchedulingClasses = $parentNamespace.allowedSchedulingClasses | default list }}
+{{- end }}
+
+{{- $vgpu := and (eq (printf "%v" ($parentNamespace.vgpu | default false)) "true") (eq (printf "%v" ((.Values.gpu).vgpu | default false)) "true") }}
 ---
 apiVersion: v1
 kind: Namespace
@@ -91,10 +103,15 @@ metadata:
     namespace.cozystack.io/monitoring: {{ $monitoring | quote }}
     namespace.cozystack.io/seaweedfs: {{ $seaweedfs | quote }}
     namespace.cozystack.io/host: {{ $computedHost | quote }}
+    namespace.cozystack.io/vgpu: {{ $vgpu | quote }}
     {{- with $schedulingClass }}
     scheduler.cozystack.io/scheduling-class: {{ . | quote }}
     {{- end }}
     alpha.kubevirt.io/auto-memory-limits-ratio: "1.0"
+  {{- with $allowedSchedulingClasses }}
+  annotations:
+    namespace.cozystack.io/allowed-scheduling-classes: {{ join "," . | quote }}
+  {{- end }}
   {{- if $existingNS }}
   ownerReferences:
   - apiVersion: v1
@@ -130,5 +147,13 @@ stringData:
       {{- end }}
       {{- with $schedulingClass }}
       schedulingClass: {{ . | quote }}
+      {{- end }}
+      {{- /* Each name is quoted rather than JSON-encoded, so it stays one YAML
+             scalar inside this block whatever characters it holds. */}}
+      {{- with $allowedSchedulingClasses }}
+      allowedSchedulingClasses: [{{ range $i, $class := . }}{{ if $i }},{{ end }}{{ quote $class }}{{ end }}]
+      {{- end }}
+      {{- if $vgpu }}
+      vgpu: true
       {{- end }}
 {{- end }}

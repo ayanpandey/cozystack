@@ -1,26 +1,13 @@
-{{/*
-Expand the name of the chart.
-*/}}
+{{- define "kubernetes.clusterAutoscalerImage" -}}
+{{- $path := printf "images/cluster-autoscaler-%s.tag" .Values.version -}}
+{{- if eq .Values.version "v1.32" -}}
+{{- $path = "images/cluster-autoscaler.tag" -}}
+{{- end -}}
+{{- required (printf "cluster-autoscaler image for Kubernetes %s is missing" .Values.version) (.Files.Get $path | trim) -}}
+{{- end -}}
+
 {{- define "kubernetes.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" }}
-{{- end }}
-
-{{/*
-Create a default fully qualified app name.
-We truncate at 63 chars because some Kubernetes name fields are limited to this (by the DNS naming spec).
-If release name contains chart name it will be used as a full name.
-*/}}
-{{- define "kubernetes.fullname" -}}
-{{- if .Values.fullnameOverride }}
-{{- .Values.fullnameOverride | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- $name := default .Chart.Name .Values.nameOverride }}
-{{- if contains $name .Release.Name }}
-{{- .Release.Name | trunc 63 | trimSuffix "-" }}
-{{- else }}
-{{- printf "%s-%s" .Release.Name $name | trunc 63 | trimSuffix "-" }}
-{{- end }}
-{{- end }}
 {{- end }}
 
 {{/*
@@ -138,12 +125,14 @@ scope from packages/system/keycloak-configure.
 {{- end }}
 
 {{/*
-Issuer URL for `mode: System`. Resolves to the platform Keycloak realm
-`cozy`, served at the root host published in the per-namespace bundle by
-cozystack-basics.
+Issuer URL for `mode: System`. Resolves to the platform Keycloak realm,
+served at the keycloak-host published in the per-namespace bundle by
+cozystack-basics (keycloak.<root-host> when the platform does not set one).
 */}}
 {{- define "kubernetes.oidc.systemIssuerURL" -}}
-{{- printf "https://keycloak.%s/realms/%s" (dig "root-host" "" (.Values._cluster | default dict)) (dig "oidc-realm-name" "cozy" (.Values._cluster | default dict) | toString) }}
+{{- $cluster := .Values._cluster | default dict }}
+{{- $keycloakHost := dig "keycloak-host" "" $cluster | default (printf "keycloak.%s" (dig "root-host" "" $cluster)) }}
+{{- printf "https://%s/realms/%s" $keycloakHost (dig "oidc-realm-name" "cozy" $cluster | toString) }}
 {{- end }}
 
 {{/*
@@ -184,29 +173,6 @@ never boots.
 {{- $ns := .Release.Namespace -}}
 {{- printf "has(claims.groups) && dyn(claims.groups).exists(g, g in [\"%s-view\", \"%s-use\", \"%s-admin\", \"%s-super-admin\"])" $ns $ns $ns $ns -}}
 {{- end }}
-
-{{- /*
-Validates and returns a duration destined for a consumer that does not reject
-a bad value: the cluster-autoscaler parses its annotation with
-time.ParseDuration and silently falls back to its built-in default on a value
-it cannot parse, and the CAPI webhook does not validate unhealthyConditions
-timeouts at all, so a zero or negative one applies and remediates a Machine the
-moment its condition flips. The values schema types these fields as strings and
-stops there, which lets "30" and "-5m" reach the template. The accepted shape
-is narrower than Go's duration grammar on purpose, because that grammar also
-admits a value large enough to overflow the parser -- the silent fallback again
--- and a fraction small enough to round to zero. The first segment must be
-positive; later segments may be zero, so the canonical rendering of a duration
-("20m0s", "1h0m0s" -- what metav1.Duration serializes to) round-trips. Every
-string this admits parses to a positive duration.
-*/ -}}
-{{- define "kubernetes.positiveDuration" -}}
-{{- $value := toString .value -}}
-{{- if not (regexMatch "^[1-9][0-9]{0,4}[smh]([0-9]{1,5}[smh]){0,2}$" $value) -}}
-{{-   fail (printf "%s must be a whole number of s, m or h (e.g. 30m, 1h30m), got %q" .field $value) -}}
-{{- end -}}
-{{- $value -}}
-{{- end -}}
 
 {{/*
   The two kube-apiserver flags the tenant control plane owns that have a
@@ -304,3 +270,78 @@ string this admits parses to a positive duration.
 {{- define "kubernetes.proxmoxControllerVmID" -}}
 {{- add 100000 (mod (atoi (adler32sum (printf "%s/%s" .Release.Namespace .Release.Name))) 800000) -}}
 {{- end -}}
+
+{{/*
+Name of the EtcdCluster this cluster owns. The operator derives two DNS
+labels from it, the member Pods (<name>-xxxxx) and the <name>-client
+Service, so it must leave seven of the 63 characters free. The app name is
+capped well inside that today; the guard holds the line if the cap moves.
+*/}}
+{{- define "kubernetes.etcd.name" -}}
+{{- $name := printf "%s-etcd" .Release.Name -}}
+{{- if gt (len $name) 56 -}}
+{{- fail (printf "etcd cluster name %q is longer than 56 characters, which leaves no room for the names etcd-operator derives from it" $name) -}}
+{{- end -}}
+{{- $name -}}
+{{- end }}
+
+{{/*
+Name of the DataStore this cluster owns. DataStore is cluster-scoped, and
+Kamaji copies the name into a pod label value, so it must be unique across
+the cluster and at most 63 characters. A namespace cannot contain a dot, so
+<namespace>.<release> never collides with another cluster's DataStore nor
+with a tenant's shared one, which the etcd chart names after its namespace.
+*/}}
+{{- define "kubernetes.etcd.dataStoreName" -}}
+{{- $name := printf "%s.%s" .Release.Namespace .Release.Name -}}
+{{- if gt (len $name) 63 -}}
+{{- $name = printf "%s-%s" (trunc 54 $name | trimSuffix "-" | trimSuffix ".") (sha256sum $name | trunc 8) -}}
+{{- end -}}
+{{- $name -}}
+{{- end }}
+
+{{/*
+The shared DataStore a pre-existing cluster runs on, or empty when the
+cluster owns its etcd. Changing a live cluster's dataStoreName starts a
+Kamaji datastore migration — tenant writes frozen while it copies, every
+worker kubelet needing a restart afterwards — so a chart upgrade must never
+cause one. The live KamajiControlPlane is the record of which datastore a
+cluster uses. _namespace.etcd is not: tenant-root publishes it to every
+tenant whether or not an etcd runs behind it, and a tenant switching its own
+etcd on would otherwise move every cluster below it.
+*/}}
+{{- define "kubernetes.etcd.sharedDataStore" -}}
+{{- $kcp := lookup "controlplane.cluster.x-k8s.io/v1alpha1" "KamajiControlPlane" .Release.Namespace .Release.Name | default dict -}}
+{{- $live := dig "spec" "dataStoreName" "" $kcp -}}
+{{- if and $live (ne $live (include "kubernetes.etcd.dataStoreName" .)) -}}
+{{- $live -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+spec.storage.storageClassName is immutable on an EtcdCluster, so the class
+is chosen once, from the replica count, and read back from the live object
+on every render after that. Unset platform keys leave it to the namespace
+default StorageClass.
+*/}}
+{{- define "kubernetes.etcd.storageClass" -}}
+{{- $live := lookup "etcd-operator.cozystack.io/v1alpha2" "EtcdCluster" .Release.Namespace (include "kubernetes.etcd.name" .) -}}
+{{- if $live -}}
+{{- dig "spec" "storage" "storageClassName" "" $live -}}
+{{- else if eq (int .Values.etcd.replicas) 1 -}}
+{{- index (.Values._cluster | default dict) "etcd-storage-class-replicated" | default "" -}}
+{{- else -}}
+{{- index (.Values._cluster | default dict) "etcd-storage-class-local" | default "" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+The cozyplane VPC this cluster runs in, as the release name of its
+VirtualPrivateCloud (the value of the sdn.cozystack.io/vpc annotation), or
+empty when the cluster runs on the default network.
+*/}}
+{{- define "kubernetes.vpc" -}}
+{{- with dig "name" "" (.Values.network | default dict) -}}
+{{- printf "virtualprivatecloud-%s" . -}}
+{{- end -}}
+{{- end }}

@@ -13,20 +13,23 @@
   Null detection uses `kindIs "invalid"` (canonical pattern) — see _tls.tpl.
 */ -}}
 {{- include "kafka.assertNameLength" . -}}
+{{- /* The quantity pattern in the schema admits a sign. */ -}}
+{{- range $key, $size := dict "kafka.size" .Values.kafka.size "kafka.controllerStorageSize" (.Values.kafka.controllerStorageSize | default "5Gi") -}}
+{{-   if le (include "cozy-lib.resources.toFloat" ($size | toString) | float64) 0.0 -}}
+{{-     fail (printf "%s (%v) must be a positive size such as 10Gi" $key $size) -}}
+{{-   end -}}
+{{- end -}}
 {{- $tlsEnabled := include "kafka.tls.enabled" . | trim -}}
 {{- $showExternal := .Values.external -}}
 {{- $kafkaVersion := include "kafka.versionMap" . -}}
 {{- $entityOperatorMemory := "512Mi" -}}
-apiVersion: kafka.strimzi.io/v1beta2
+apiVersion: kafka.strimzi.io/v1
 kind: Kafka
 metadata:
   name: {{ .Release.Name }}
   labels:
     app.kubernetes.io/instance: {{ .Release.Name }}
     app.kubernetes.io/managed-by: {{ .Release.Service }}
-  annotations:
-    strimzi.io/node-pools: enabled
-    strimzi.io/kraft: enabled
 spec:
   kafka:
     version: {{ $kafkaVersion }}
@@ -44,6 +47,11 @@ spec:
         port: 9094
         type: loadbalancer
         tls: {{ $tlsEnabled }}
+        {{- /* The listener sits on a public LoadBalancer address, so it never
+               accepts an anonymous client. Credentials come from the KafkaUsers
+               rendered in users.yaml. */}}
+        authentication:
+          type: scram-sha-512
       {{- end }}
     config:
       {{- if eq (int .Values.kafka.replicas) 1 }}
@@ -65,6 +73,13 @@ spec:
       default.replication.factor: 3
       min.insync.replicas: 2
       {{- end }}
+    template:
+      pod:
+        metadata:
+          labels:
+            # The nodes read their certificates from Secrets through the
+            # Kubernetes API (Strimzi's strimzisecrets config provider).
+            policy.cozystack.io/allow-to-apiserver: "true"
     metricsConfig:
       type: jmxPrometheusExporter
       valueFrom:
@@ -72,12 +87,12 @@ spec:
           name: {{ .Release.Name }}-metrics
           key: kafka-metrics-config.yml
   entityOperator:
-    # Tenant namespaces ship a LimitRange that defaults containers to 128Mi.
+    # Tenant namespaces whose quota bounds memory ship a LimitRange that
+    # defaults containers to 128Mi.
     # The topic-operator and user-operator are JVM processes and OOMKill at
     # that default, leaving the entity-operator in CrashLoopBackOff so
     # KafkaTopics/KafkaUsers never reconcile. Set explicit resources so they
-    # don't inherit the namespace default. JAVA_TOOL_OPTIONS: see
-    # kafka.javaToolOptions.
+    # don't inherit the namespace default.
     topicOperator:
       resources:
         requests:
@@ -103,11 +118,3 @@ spec:
           labels:
             policy.cozystack.io/allow-to-apiserver: "true"
         enableServiceLinks: false
-      topicOperatorContainer:
-        env:
-          - name: JAVA_TOOL_OPTIONS
-            value: {{ include "kafka.javaToolOptions" (dict "memory" $entityOperatorMemory) | quote }}
-      userOperatorContainer:
-        env:
-          - name: JAVA_TOOL_OPTIONS
-            value: {{ include "kafka.javaToolOptions" (dict "memory" $entityOperatorMemory) | quote }}

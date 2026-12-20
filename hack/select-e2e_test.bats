@@ -202,6 +202,23 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
+@test "the CI-only tools select nothing and do not escalate the rest" {
+    tmp=$(mktemp -d)
+    cp -r packages/core/platform/sources "$tmp/sources"
+    printf '%s\n' cmd/api-gate/main.go > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    [ -z "$output" ]
+    # Beside a package, the package alone decides the selection.
+    printf '%s\n' cmd/api-gate/main.go packages/apps/postgres/values.yaml > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
+    assert_selection "a CI-only tool must not widen a package selection" "$output" "postgres"
+    # Any other cmd/ directory is a shipped binary and still escalates.
+    echo "cmd/cozystack-api/main.go" > "$tmp/diff"
+    output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources" 2>/dev/null)
+    assert_full_suite "$output"
+    rm -rf "$tmp"
+}
+
 @test "kubernetes-application maps to the two kubernetes suites" {
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
@@ -722,7 +739,8 @@ assert_full_suite() {
         packages/tests/cozy-lib-tests/templates/tests/quota.yaml \
         packages/system/.gitattributes \
         packages/system/backup-controller/definitions/.gitattributes \
-        packages/system/backupstrategy-controller/definitions/.gitattributes > "$tmp/diff"
+        packages/system/backupstrategy-controller/definitions/.gitattributes \
+        packages/system/cozystack-controller/definitions/.gitattributes > "$tmp/diff"
     output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
     [ -z "$output" ]
     # The .gitattributes rule is an ENUMERATION and must stay one. The
@@ -1128,7 +1146,7 @@ assert_full_suite() {
     rm -rf "$tmp"
 }
 
-@test "an etcd-operator change selects the etcd suite, not the whole run" {
+@test "an etcd-operator change selects the suites that run an etcd, not the whole run" {
     # cozystack.etcd-operator reached no runnable suite, so every change to the
     # operator ran all 21 -- 5 of the last 150 merged pull requests. The suite
     # exists and the app genuinely needs the operator (extra/etcd renders kind:
@@ -1136,6 +1154,8 @@ assert_full_suite() {
     # was the dependsOn edge that makes the app reachable from it. Both operator
     # components are asserted: the reverse walk starts from whichever
     # PackageSource owns the changed path, and the CRDs sit in the same source.
+    # Every tenant Kubernetes cluster renders an EtcdCluster of its own as well,
+    # so the kubernetes-application edge brings in the suites that create one.
     tmp=$(mktemp -d)
     cp -r packages/core/platform/sources "$tmp/sources"
     # Guard the premise: without the edge this passes for the wrong reason,
@@ -1145,8 +1165,8 @@ assert_full_suite() {
         packages/system/etcd-operator-crds/templates/etcd-clusters.yaml; do
         echo "$path" > "$tmp/diff"
         output=$(hack/select-e2e.sh "$tmp/diff" "$tmp/sources")
-        assert_selection "an etcd-operator change must select only the etcd suite" \
-            "$output" "etcd"
+        assert_selection "an etcd-operator change must select the etcd and tenant Kubernetes suites" \
+            "$output" "computeplane etcd kubernetes-latest kubernetes-previous"
     done
     rm -rf "$tmp"
 }
