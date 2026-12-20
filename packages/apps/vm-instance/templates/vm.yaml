@@ -20,6 +20,23 @@
 {{-   fail "Either instanceType or resources (cpu, sockets, memory) must be specified" }}
 {{- end }}
 {{- $networks := .Values.networks | default .Values.subnets }}
+{{- /* On the cozyplane networking variant a VM joins its VPC through a pod
+       annotation: no multus, no secondary interfaces, and exactly one VPC per
+       pod — so more than one network cannot be honored and must not render. */ -}}
+{{- $cozyplaneSDN := .Capabilities.APIVersions.Has "sdn.cozystack.io/v1alpha1/VPC" }}
+{{- if and $cozyplaneSDN (gt (len ($networks | default list)) 1) }}
+{{- fail (printf "the cozyplane networking variant joins a VM to exactly one VPC, got %d networks" (len $networks)) }}
+{{- end }}
+{{- $routeTable := .Values.routeTable | default "" }}
+{{- if $routeTable }}
+{{-   if not $cozyplaneSDN }}
+{{-     fail (printf "routeTable %q names a cozyplane RouteTable, but the cluster does not serve sdn.cozystack.io: route tables need the cozyplane networking variant" $routeTable) }}
+{{-   end }}
+{{-   if not $networks }}
+{{-     fail (printf "routeTable %q needs the VM to join a VPC: name the VirtualPrivateCloud in networks" $routeTable) }}
+{{-   end }}
+{{- end }}
+{{- $gpus := include "cozy-lib.gpu.entries" (list .Values.gpus .Values._cluster) | fromJson }}
 
 apiVersion: kubevirt.io/v1
 kind: VirtualMachine
@@ -29,19 +46,19 @@ metadata:
     {{- include "virtual-machine.labels" . | nindent 4 }}
 spec:
   {{- if hasKey .Values "runStrategy" }}
-  runStrategy: {{ .Values.runStrategy }}
+  runStrategy: {{ .Values.runStrategy | quote }}
   {{- else }}
   runStrategy: {{ ternary "Always" "Halted" (.Values.running | default true) }}
   {{- end }}
   {{- with $instanceType }}
   instancetype:
     kind: VirtualMachineClusterInstancetype
-    name: {{ . }}
+    name: {{ . | quote }}
     {{- end }}
   {{- with .Values.instanceProfile }}
   preference:
     kind: VirtualMachineClusterPreference
-    name: {{ . }}
+    name: {{ . | quote }}
     {{- end }}
   template:
     metadata:
@@ -55,8 +72,25 @@ spec:
         ovn.kubernetes.io/ip_address: {{ $ovnIP.spec.ipAddress | quote }}
         {{- end }}
         {{- end }}
+        {{- if $cozyplaneSDN }}
+        sdn.cozystack.io/port-claim: {{ include "virtual-machine.fullname" . }}
+        {{- end }}
+        {{- if and $cozyplaneSDN (gt (len ($networks | default list)) 0) }}
+        {{- /* The VPC lives in the VM's own namespace, so the bare release name
+               resolves; <owner-ns>/<vpc> is only for foreign VPCs. */}}
+        sdn.cozystack.io/vpc: {{ printf "virtualprivatecloud-%s" (index $networks 0).name | quote }}
+        {{- with $routeTable }}
+        sdn.cozystack.io/route-table: {{ . | quote }}
+        {{- end }}
+        {{- end }}
+        {{- with $gpus.classes }}
+        cozystack.io/gpus: {{ toJson . | quote }}
+        {{- end }}
       labels:
         {{- include "virtual-machine.labels" . | nindent 8 }}
+        {{- if $gpus.classes }}
+        cozystack.io/gpu-reference: "true"
+        {{- end }}
     spec:
       domain:
         {{- $domainRes := include "virtual-machine.domainResources" . | fromJson -}}
@@ -84,14 +118,14 @@ spec:
             enabled: true
         {{- end }}
         devices:
-          {{- if .Values.gpus }}
+          {{- with $gpus.names }}
           gpus:
-          {{- range $i, $gpu := .Values.gpus }}
+          {{- range $i, $name := . }}
           - name: gpu{{ add $i 1 }}
-            deviceName: {{ $gpu.name }}
+            deviceName: {{ $name | quote }}
           {{- end }}
           {{- end }}
-          disks:
+          disks:{{ if not (or .Values.disks .Values.cloudInit .Values.sshKeys .Values.netplanDhcp) }} []{{ end }}
           {{- /* KubeVirt rejects two devices sharing a bootOrder, so a clash is
                  reported here with the disk names rather than surfacing as a
                  webhook denial on the VirtualMachine. */}}
@@ -102,14 +136,14 @@ spec:
           {{-   fail (printf "disks %q and %q both have bootOrder %d; boot orders must be unique" . $disk.name $bootOrder) }}
           {{- end }}
           {{- $_ := set $bootOrderOwners (toString $bootOrder) $disk.name }}
-          - name: disk-{{ $disk.name }}
+          - name: {{ printf "disk-%s" $disk.name | quote }}
             {{- $dv := lookup "cdi.kubevirt.io/v1beta1" "DataVolume" $.Release.Namespace (printf "vm-disk-%s" $disk.name) }}
             {{- if $dv }}
             {{- $isOptical := and (hasKey $dv.metadata.annotations "vm-disk.cozystack.io/optical") (eq (index $dv.metadata.annotations "vm-disk.cozystack.io/optical") "true") }}
             {{- $deviceKey := ternary "cdrom" "disk" $isOptical }}
             {{- if $disk.bus }}
             {{ $deviceKey }}:
-              bus: {{ $disk.bus }}
+              bus: {{ $disk.bus | quote }}
             {{- else }}
             {{ $deviceKey }}: {}
             {{- end }}
@@ -125,9 +159,11 @@ spec:
           interfaces:
           - name: default
             bridge: {}
+          {{- if not $cozyplaneSDN }}
           {{- range $i, $net := $networks }}
-          - name: {{ $net.name }}
+          - name: {{ $net.name | quote }}
             bridge: {}
+          {{- end }}
           {{- end }}
         machine:
           type: ""
@@ -145,11 +181,11 @@ spec:
 
       {{- include "virtual-machine.nodeAffinity" . | nindent 6 }}
 
-      volumes:
+      volumes:{{ if not (or .Values.disks .Values.cloudInit .Values.sshKeys .Values.netplanDhcp) }} []{{ end }}
       {{- range .Values.disks }}
-      - name: disk-{{ .name }}
+      - name: {{ printf "disk-%s" .name | quote }}
         dataVolume:
-          name: vm-disk-{{ .name }}
+          name: {{ printf "vm-disk-%s" .name | quote }}
       {{- end }}
       {{- if or .Values.cloudInit .Values.sshKeys .Values.netplanDhcp }}
       - name: cloudinitdisk
@@ -166,8 +202,10 @@ spec:
       networks:
       - name: default
         pod: {}
+      {{- if not $cozyplaneSDN }}
       {{- range $i, $net := $networks }}
-      - name: {{ $net.name }}
+      - name: {{ $net.name | quote }}
         multus:
-          networkName: {{ $.Release.Namespace }}/{{ $net.name }}
+          networkName: {{ printf "%s/%s" $.Release.Namespace $net.name | quote }}
+      {{- end }}
       {{- end }}

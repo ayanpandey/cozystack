@@ -41,7 +41,7 @@ jobs:
   #    packages artifact + installer chart on GHCR. No rebuild.
   mirror:
     name: Mirror images to GHCR
-    if: vars.NIGHTLY_ENABLED == 'true' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.repository == 'cozystack/cozystack' && (vars.NIGHTLY_ENABLED == 'true' || github.event_name == 'workflow_dispatch') }}
     runs-on: oracle-vm-4cpu-16gb-x86-64
     timeout-minutes: 60
     permissions:
@@ -130,7 +130,7 @@ jobs:
           echo "Resolved main build: sha=$sha version=$version packages_ref=$packages_ref"
 
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ steps.resolve.outputs.sha }}
           fetch-depth: 1
@@ -188,6 +188,7 @@ jobs:
   # ── Assemble the Talos nocloud disk from the upstream imager (no cozystack
   #    image dependency) and publish it as a GHCR OCI artifact.
   build-disk:
+    if: github.repository == 'cozystack/cozystack'
     name: Build & publish nocloud disk
     needs: [mirror]
     runs-on: oracle-vm-4cpu-16gb-x86-64
@@ -197,7 +198,7 @@ jobs:
       packages: write
     steps:
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.mirror.outputs.sha }}
           fetch-depth: 1
@@ -239,6 +240,7 @@ jobs:
   #    upstream Talos image, so the nocloud disk built above is published but
   #    not exercised here, and e2e does not wait for it.
   e2e:
+    if: github.repository == 'cozystack/cozystack'
     name: E2E (full suite)
     needs: [mirror]
     # Same sandbox as the other e2e lanes: three nodes at 8 vCPU / 24 GiB each
@@ -256,7 +258,7 @@ jobs:
       packages: read
     steps:
       - name: Checkout source commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.mirror.outputs.sha }}
           fetch-depth: 1
@@ -379,7 +381,7 @@ jobs:
 
       - name: Upload chainsaw report
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chainsaw-report
           path: _out/chainsaw-report.xml
@@ -418,7 +420,7 @@ jobs:
 
       - name: Upload cozyreport.tgz
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cozyreport
           path: _out/cozyreport.tgz

@@ -8,8 +8,9 @@
 # Output:
 #   - empty         no E2E impact, decided by one of the rules that select
 #                   nothing: step 1 for docs/, dashboards/ and *.md, step 2 for
-#                   a *.disabled Chainsaw suite and for an
-#                   examples/backups/<app>/ with no suite, and
+#                   a *.disabled Chainsaw suite, for an
+#                   examples/backups/<app>/ with no suite and for the CI-only
+#                   tool cmd/api-gate/, and
 #                   inert_config_pattern for repo meta and agent config
 #   - <suite names> selected per the PackageSource dependency graph
 #   - full list     any path that affects all tests, OR an unrecognised
@@ -144,12 +145,12 @@ full_suite_pattern='^(packages/library/|packages/core/|api/|cmd/|internal/|pkg/|
 #                     packages/library/ in full_suite_pattern
 #   - boilerplate.go.txt / dcgm-default-counters.csv  codegen header; a CSV read
 #                     only by check-gpu-recording-rules.bats
-#   - the three .gitattributes  ENUMERATED, not matched by name. Every
-#                     .gitattributes in this tree holds nothing but
-#                     `linguist-generated` markers — GitHub's language-stats and
-#                     diff-collapsing hint, which reaches no build, chart or test
-#                     — and these are the three whose classification the entry
-#                     changes; the two under api/ and internal/ are escalated by
+#   - the listed .gitattributes  ENUMERATED, not matched by name. Each
+#                     holds nothing but `linguist-generated` markers —
+#                     GitHub's language-stats and diff-collapsing hint, which
+#                     reaches no build, chart or test — and these are the
+#                     ones whose classification the entry changes; the two
+#                     under api/ and internal/ are escalated by
 #                     full_suite_pattern first, so an entry for them would be
 #                     dead. The justification is about what these files CONTAIN,
 #                     and the file name does not carry it: .gitattributes can also
@@ -164,7 +165,7 @@ full_suite_pattern='^(packages/library/|packages/core/|api/|cmd/|internal/|pkg/|
 #                     .gitattributes NOT on this list is classified by whatever
 #                     rule its path falls under — the graph, or the unclassified
 #                     fall-through — both of which fail safe
-inert_config_pattern='^(examples/|\.github/|\.claude/|\.gemini/|img/|hack/testdata/|packages/tests/|hack/[^/]+\.bats$|hack/test_helper\.bash$|hack/boilerplate\.go\.txt$|hack/dcgm-default-counters\.csv$|LICENSE$|\.gitignore$|\.pre-commit-config\.yaml$|\.coderabbit\.yaml$|packages/system/\.gitattributes$|packages/system/(backup-controller|backupstrategy-controller)/definitions/\.gitattributes$)'
+inert_config_pattern='^(examples/|\.github/|\.claude/|\.gemini/|img/|hack/testdata/|packages/tests/|hack/[^/]+\.bats$|hack/test_helper\.bash$|hack/boilerplate\.go\.txt$|hack/dcgm-default-counters\.csv$|LICENSE$|\.gitignore$|\.pre-commit-config\.yaml$|\.coderabbit\.yaml$|packages/system/\.gitattributes$|packages/system/(backup-controller|backupstrategy-controller|cozystack-controller)/definitions/\.gitattributes$)'
 
 # All known Chainsaw suites: every dir directly under hack/e2e-chainsaw/ in
 # which Chainsaw v0.2.15 would find a Test (pkg/discovery/load.go and step.go).
@@ -269,6 +270,9 @@ src_to_suites() {
     # create KubernetesNodes natively.
     kubernetes-nodes-application) echo "kubernetes-latest kubernetes-previous computeplane" ;;
     securitygroup-controller) echo securitygroup ;;
+    # endpointattachment is the only suite that installs the address
+    # substrate, so it is the one that covers both packages.
+    address-controller|metallb-iad) echo endpointattachment ;;
     # The kafka app source covers both the app suite and the metadata-backup
     # roundtrip, so an edit to packages/apps/kafka (or kafka-operator, which
     # reaches this source) selects both.
@@ -496,6 +500,14 @@ while IFS= read -r file || [ -n "$file" ]; do
       # select nothing.
       echo "select-e2e: '$file' belongs to no single backup walkthrough — escalating to the full suite" >&2
       trigger_full=1
+      continue ;;
+    cmd/api-gate/*)
+      # CI-only Go tools. No image builds them and nothing in the e2e sandbox
+      # runs them, so an edit cannot regress a suite. Matched here because
+      # full_suite_pattern takes all of cmd/ and is checked before the inert
+      # list. The plan job's `code` output and e2e-fork.yaml skip e2e for a
+      # diff made only of these and docs/; this arm keeps them from escalating
+      # a diff that also touches something else.
       continue ;;
   esac
 

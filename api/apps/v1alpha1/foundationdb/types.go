@@ -50,6 +50,10 @@ type ConfigSpec struct {
 	// Enable automatic pod replacements.
 	// +kubebuilder:default:=true
 	AutomaticReplacements bool `json:"automaticReplacements"`
+	// Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.
+	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=63
+	SchedulingClass string `json:"schedulingClass"`
 }
 
 type Backup struct {
@@ -67,12 +71,15 @@ type Backup struct {
 type BackupS3 struct {
 	// DEPRECATED S3 bucket name.
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern="^([a-z0-9][a-z0-9.-]*[a-z0-9])?$"
 	Bucket string `json:"bucket"`
 	// DEPRECATED S3 credentials.
 	// +kubebuilder:default:={}
 	Credentials BackupS3Credentials `json:"credentials"`
 	// DEPRECATED S3 endpoint URL.
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:Pattern="^[^\\s\"'$`\\x5c;&|<>(){}]*$"
 	Endpoint string `json:"endpoint"`
 	// DEPRECATED S3 region.
 	// +kubebuilder:default:="us-east-1"
@@ -106,9 +113,13 @@ type Cluster struct {
 type ClusterFaultDomain struct {
 	// Fault domain key.
 	// +kubebuilder:default:="kubernetes.io/hostname"
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern="^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
 	Key string `json:"key"`
 	// Fault domain value source.
 	// +kubebuilder:default:="spec.nodeName"
+	// +kubebuilder:validation:MaxLength=317
+	// +kubebuilder:validation:Pattern="^[A-Za-z0-9_.$'\\[\\]/-]*$"
 	ValueFrom string `json:"valueFrom"`
 }
 
@@ -152,6 +163,8 @@ type Storage struct {
 	Size resource.Quantity `json:"size"`
 	// Storage class (if not set, uses cluster default).
 	// +kubebuilder:default:=""
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern="^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageClass is immutable"
 	StorageClass string `json:"storageClass"`
 }

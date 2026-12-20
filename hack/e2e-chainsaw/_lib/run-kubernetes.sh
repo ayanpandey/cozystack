@@ -18,7 +18,7 @@ cozy_e2e_storage_class() {
   esac
 }
 
-# talos_spec_block: emit the tenant Kubernetes CR `spec.talos` block with the Talos
+# talos_spec_block: emit the tenant KubernetesNodes CR `spec.talos` block with the Talos
 # OS image cache (imageFactoryURL) when the in-sandbox cache is up. Prints nothing
 # when it falls back to the public default, so the chart default applies.
 # Indented for insertion directly under `spec:` in the heredoc below.
@@ -99,12 +99,17 @@ cozy_wait_helmrelease_upgrade() {
   local name="$2"
   local previous_generation="$3"
   local timeout_seconds="${4:-600}"
+  if [ "$#" -gt 4 ]; then
+    shift 4
+  else
+    shift "$#"
+  fi
   local deadline=$(( $(date +%s) + timeout_seconds ))
   local state generation observed ready stalled
 
   while [ "$(date +%s)" -lt "${deadline}" ]; do
-    state=$(kubectl -n "${namespace}" get helmrelease "${name}" \
-      -o 'jsonpath={.metadata.generation}{"|"}{.status.observedGeneration}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.status.conditions[?(@.type=="Stalled")].status}' \
+    state=$(kubectl "$@" --namespace "${namespace}" get helmrelease "${name}" \
+      --output 'jsonpath={.metadata.generation}{"|"}{.status.observedGeneration}{"|"}{.status.conditions[?(@.type=="Ready")].status}{"|"}{.status.conditions[?(@.type=="Stalled")].status}' \
       2>/dev/null) || state=
     IFS='|' read -r generation observed ready stalled <<EOF
 ${state}
@@ -112,7 +117,7 @@ EOF
 
     if [ "${stalled}" = True ]; then
       echo "HelmRelease ${namespace}/${name} stalled while applying generation ${generation:-<unknown>}" >&2
-      if ! kubectl -n "${namespace}" describe helmrelease "${name}" >&2; then
+      if ! kubectl "$@" --namespace "${namespace}" describe helmrelease "${name}" >&2; then
         echo "The HelmRelease failure diagnostic could not be collected" >&2
       fi
       return 1
@@ -132,7 +137,7 @@ EOF
   done
 
   echo "HelmRelease ${namespace}/${name} did not reconcile a generation newer than ${previous_generation} within ${timeout_seconds}s" >&2
-  if ! kubectl -n "${namespace}" describe helmrelease "${name}" >&2; then
+  if ! kubectl "$@" --namespace "${namespace}" describe helmrelease "${name}" >&2; then
     echo "The HelmRelease timeout diagnostic could not be collected" >&2
   fi
   return 1
@@ -145,6 +150,69 @@ cozy_oidc_bindings() {
     --selector="app.kubernetes.io/managed-by=cozystack-oidc,app.kubernetes.io/instance=kubernetes-${test_name}" \
     -o 'jsonpath={range .items[*]}{.subjects[0].name}{"\t"}{.roleRef.name}{"\n"}{end}') || return 1
   printf '%s' "${bindings}" | sort
+}
+
+# The cluster runs on an etcd of its own: the control plane names the DataStore
+# the chart renders for this release, and that etcd reports Available. The e2e
+# install leaves tenant-root's etcd off, so a cluster that fell back on a
+# shared one would not have come up at all; this names what it runs on instead.
+cozy_assert_own_etcd() {
+  local release="kubernetes-$1"
+  local datastore
+  datastore=$(kubectl --namespace tenant-test get kamajicontrolplanes.controlplane.cluster.x-k8s.io "${release}" --output jsonpath='{.spec.dataStoreName}')
+  if [ "${datastore}" != "tenant-test.${release}" ]; then
+    echo "FAIL: ${release} runs on DataStore '${datastore}', not on its own tenant-test.${release}" >&2
+    false
+  fi
+  kubectl get datastores.kamaji.clastix.io "tenant-test.${release}" --output name
+  kubectl_wait_retry etcdclusters.etcd-operator.cozystack.io --namespace tenant-test "${release}-etcd" --timeout=2m --for=condition=Available
+}
+
+# The cluster's etcd goes with it: the EtcdCluster and DataStore with the
+# release, the member PVCs by garbage collection, and the cert-manager Secrets
+# by the chart's post-delete Job. Anything left behind holds storage and quota
+# in the tenant namespace for good.
+# One read for cozy_wait_etcd_reaped, cut off at 20s or at the caller's
+# deadline ($1, epoch seconds), whichever comes first. Past the deadline it
+# does not run at all and fails like a read that timed out.
+_cozy_etcd_reaped_read() {
+  local _remain=$(( $1 - $(date +%s) ))
+  shift
+  [ "$_remain" -gt 0 ] || return 124
+  [ "$_remain" -le 20 ] || _remain=20
+  timeout --kill-after=5 "$_remain" "$@"
+}
+
+cozy_wait_etcd_reaped() {
+  local release="kubernetes-$1"
+  local _timeout="${2:-180}"
+  local _deadline=$(( $(date +%s) + _timeout ))
+  local _left
+  while :; do
+    # Each query exits the subshell on failure by hand: errexit is off inside a
+    # function its caller runs under ||, which cozy_cleanup does. A query that
+    # runs out of time counts as failed, so a hung read cannot keep the batch
+    # past the deadline. An empty label list goes to stderr as "No resources
+    # found", hence the 2>/dev/null.
+    _left=$(
+      _cozy_etcd_reaped_read "$_deadline" kubectl --namespace tenant-test get etcdclusters.etcd-operator.cozystack.io "${release}-etcd" --output name --ignore-not-found || exit 1
+      _cozy_etcd_reaped_read "$_deadline" kubectl get datastores.kamaji.clastix.io "tenant-test.${release}" --output name --ignore-not-found || exit 1
+      _cozy_etcd_reaped_read "$_deadline" kubectl --namespace tenant-test get pvc --selector "etcd-operator.cozystack.io/cluster=${release}-etcd" --output name 2>/dev/null || exit 1
+      for _s in peer-ca ca server peer client; do
+        _cozy_etcd_reaped_read "$_deadline" kubectl --namespace tenant-test get secret "${release}-etcd-${_s}-tls" --output name --ignore-not-found || exit 1
+      done
+    ) || _left="${_left:+${_left} }(a query failed)"
+    if [ -z "${_left}" ]; then
+      echo "» ${release} etcd, DataStore, PVCs and Secrets are gone"
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "${_deadline}" ]; then
+      echo "» ERROR: ${release} etcd leftovers after ${_timeout}s:" >&2
+      printf '%s\n' "${_left}" | sed 's/^/  etcd-leftover: /' >&2
+      return 1
+    fi
+    sleep 5
+  done
 }
 
 cozy_assert_oidc_apiserver_flags() {
@@ -264,6 +332,74 @@ cozy_switch_and_assert_oidc_custom_config() {
   fi
   if [ -n "${probe}" ]; then
     echo "System-mode OIDC kubeconfig survived the CustomConfig upgrade" >&2
+    return 1
+  fi
+}
+
+# The VMAgent finalizer must release generated RBAC while the combined
+# monitoring release's operator is still running.
+cozy_assert_monitoring_agents_removal() {
+  local test_name="$1"
+  local release="kubernetes-${test_name}"
+  local kc="tenantkubeconfig-${test_name}"
+  local management_kc="${KUBECONFIG:?KUBECONFIG must name the management kubeconfig}"
+  local management_context tenant_context
+  local agents="${release}-monitoring-agents"
+  # Named by the operator after the VMAgent and deleted only by its finalizer.
+  local rbac="monitoring:cozy-monitoring:vmagent-vmagent"
+  local previous_generation vmagent_left rbac_left operator_left
+
+  management_context=$(yq --exit-status --unwrapScalar '."current-context"' "${management_kc}") || return 1
+  tenant_context=$(yq --exit-status --unwrapScalar '."current-context"' "${kc}") || return 1
+  [ -n "${management_context}" ] && [ -n "${tenant_context}" ] || return 1
+
+  previous_generation=$(kubectl --kubeconfig "${management_kc}" --context "${management_context}" \
+    --namespace tenant-test get helmrelease "${release}" --output jsonpath='{.metadata.generation}') || return 1
+  kubectl --kubeconfig "${management_kc}" --context "${management_context}" --namespace tenant-test \
+    patch kuberneteses.apps.cozystack.io "${test_name}" \
+    --type=merge --patch '{"spec":{"addons":{"monitoringAgents":{"enabled":true}}}}' || return 1
+  cozy_wait_helmrelease_upgrade tenant-test "${release}" "${previous_generation}" 600 \
+    --kubeconfig "${management_kc}" --context "${management_context}" || return 1
+  # The combined release carries a 10m install timeout.
+  kubectl --kubeconfig "${management_kc}" --context "${management_context}" --namespace tenant-test \
+    wait "helmrelease/${agents}" --for=create --timeout=11m || return 1
+  kubectl --kubeconfig "${management_kc}" --context "${management_context}" --namespace tenant-test \
+    wait "helmrelease/${agents}" --for=condition=ready --timeout=11m || return 1
+  # Positive controls keep teardown from passing without a reconciled agent.
+  kubectl --kubeconfig "${kc}" --context "${tenant_context}" --namespace cozy-monitoring \
+    wait vmagent/vmagent --for=create --timeout=2m || return 1
+  kubectl --kubeconfig "${kc}" --context "${tenant_context}" \
+    wait "clusterrole/${rbac}" "clusterrolebinding/${rbac}" --for=create --timeout=2m || return 1
+  kubectl --kubeconfig "${kc}" --context "${tenant_context}" --namespace cozy-victoria-metrics-operator \
+    wait deployment/victoria-metrics-operator --for=create --timeout=2m || return 1
+  kubectl --kubeconfig "${kc}" --context "${tenant_context}" --namespace cozy-victoria-metrics-operator \
+    wait deployment/victoria-metrics-operator --for=condition=Available --timeout=2m || return 1
+
+  cozy_guard_helmrelease tenant-test "${agents}" "" \
+    --kubeconfig "${management_kc}" --context "${management_context}" || return 1
+
+  previous_generation=$(kubectl --kubeconfig "${management_kc}" --context "${management_context}" \
+    --namespace tenant-test get helmrelease "${release}" --output jsonpath='{.metadata.generation}') || return 1
+  kubectl --kubeconfig "${management_kc}" --context "${management_context}" --namespace tenant-test \
+    patch kuberneteses.apps.cozystack.io "${test_name}" \
+    --type=merge --patch '{"spec":{"addons":{"monitoringAgents":{"enabled":false}}}}' || return 1
+  cozy_wait_helmrelease_upgrade tenant-test "${release}" "${previous_generation}" 600 \
+    --kubeconfig "${management_kc}" --context "${management_context}" || return 1
+  # Stay below the 10m uninstall timeout so a stuck finalizer is observed.
+  kubectl --kubeconfig "${management_kc}" --context "${management_context}" --namespace tenant-test \
+    wait "helmrelease/${agents}" --for=delete --timeout=5m || return 1
+
+  kubectl --kubeconfig "${kc}" --context "${tenant_context}" \
+    get customresourcedefinition vmagents.operator.victoriametrics.com --output name || return 1
+  vmagent_left=$(kubectl --kubeconfig "${kc}" --context "${tenant_context}" --namespace cozy-monitoring \
+    get vmagent/vmagent --ignore-not-found --output name) || return 1
+  rbac_left=$(kubectl --kubeconfig "${kc}" --context "${tenant_context}" \
+    get "clusterrole/${rbac}" "clusterrolebinding/${rbac}" --ignore-not-found --output name) || return 1
+  operator_left=$(kubectl --kubeconfig "${kc}" --context "${tenant_context}" --namespace cozy-victoria-metrics-operator \
+    get deployment/victoria-metrics-operator --ignore-not-found --output name) || return 1
+  if [ -n "${vmagent_left}${rbac_left}${operator_left}" ]; then
+    printf 'turning Monitoring Agents off left objects in the tenant cluster:\n%s\n%s\n%s\n' \
+      "${vmagent_left}" "${rbac_left}" "${operator_left}" >&2
     return 1
   fi
 }
@@ -430,6 +566,52 @@ cozy_wait_schedulable_node() {
   done
 }
 
+# The storage control plane the cluster under test runs, as the install was
+# told (COZY_STORAGE_BACKEND, forwarded into the sandbox). Unset means linstor,
+# the default every lane installs; anything else unknown is refused rather than
+# read as linstor, which would poll a controller that does not exist.
+_cozy_storage_backend() {
+  case "${COZY_STORAGE_BACKEND:-linstor}" in
+    linstor | blockstor) printf '%s\n' "${COZY_STORAGE_BACKEND:-linstor}" ;;
+    *)
+      echo "» ERROR: COZY_STORAGE_BACKEND must be linstor or blockstor, got '${COZY_STORAGE_BACKEND}'" >&2
+      return 2
+      ;;
+  esac
+}
+
+# Print `<free_kib>:<node>` for every ZFS pool that reports a free capacity.
+# The LINSTOR path asks the controller, whose `sp l` serves one outer array of
+# pool objects with free_capacity in KiB; OFFLINE satellites omit it, and the
+# DISKLESS placeholder carries a Long.MAX_VALUE sentinel, so both are skipped.
+# The blockstor path reads the StoragePool objects, whose status.freeCapacity
+# is in KiB too; there is no controller pod to exec into.
+_cozy_pool_free_rows() {
+  _backend=$(_cozy_storage_backend) || return 2
+  if [ "$_backend" = blockstor ]; then
+    # Read first and filter second: piped, the read's status is jq's, and jq
+    # on empty input succeeds.
+    _pools_json=$(kubectl get storagepools.blockstor.org --request-timeout=20s -o json) || return 1
+    printf '%s\n' "$_pools_json" |
+      jq -r '.items[] | select((.spec.providerKind | test("^ZFS")) and .status.freeCapacity != null) | "\(.status.freeCapacity):\(.spec.nodeName)"'
+    return
+  fi
+  # jq lives inside the controller pod (Debian-bookworm base, `sh` is dash,
+  # so the script stays POSIX).
+  kubectl -n cozy-linstor exec deploy/linstor-controller -- sh -c '
+    linstor --machine-readable sp l 2>/dev/null |
+    jq -r "first | .[] | select((.provider_kind | test(\"^ZFS\")) and .free_capacity != null) | \"\(.free_capacity):\(.node_name)\""
+  '
+}
+
+_cozy_pool_diagnostics() {
+  if [ "$(_cozy_storage_backend 2>/dev/null)" = blockstor ]; then
+    kubectl get storagepools.blockstor.org -o wide --request-timeout=20s 2>&1
+    return
+  fi
+  kubectl -n cozy-linstor exec deploy/linstor-controller -- linstor --no-color sp l 2>&1
+}
+
 # Block until every ZFS storage pool on every LINSTOR satellite reports at
 # least _min_free_gib of FreeCapacity. Motivation is proven from a
 # cozyreport artefact captured by hack/cozyreport.sh (see PR #3044 run
@@ -461,36 +643,34 @@ cozy_wait_linstor_pool_free() {
   _timeout="${2:-300}"
   _min_free_kib=$(( _min_free_gib * 1024 * 1024 ))
   _deadline=$(( $(date +%s) + _timeout ))
+  # Settled once, before polling. Inside the loop every non-zero status is a
+  # read that failed and is retried: the remote jq exits 2 on the truncated or
+  # error output a restarting controller can print, so no status of the read
+  # can double as "give up".
+  _cozy_storage_backend >/dev/null || return 2
   while :; do
-    # jq lives inside the controller pod (Debian-bookworm base, `sh` is
-    # dash — keep the heredoc POSIX-safe). LINSTOR's `--machine-readable`
-    # output for `sp l` on LINSTOR 1.33.x is a one-element outer array
-    # whose sole element is a flat array of storage-pool objects; each
-    # pool object exposes free_capacity at the top level in KiB. Filter
-    # to ZFS variants (both `ZFS` and `ZFS_THIN`) so DISKLESS
-    # placeholders (whose free_capacity is a Long.MAX_VALUE sentinel)
-    # and any future non-ZFS driver are skipped. Also guard against
-    # OFFLINE satellites, whose pool objects omit free_capacity entirely
-    # (StoragePool schema marks it optional) — without the null guard
-    # `sort -n` would rank the string "null" ahead of real numbers and
-    # the loop would silently poll to timeout. Emit
-    # `<free_capacity_kib>:<node>` lines so a single sort yields the
-    # smallest pool and its owner in one round-trip.
-    _min_line=$(kubectl -n cozy-linstor exec deploy/linstor-controller -- sh -c '
-      linstor --machine-readable sp l 2>/dev/null |
-      jq -r "first | .[] | select((.provider_kind | test(\"^ZFS\")) and .free_capacity != null) | \"\(.free_capacity):\(.node_name)\"" |
-      sort -n | head -n 1
-    ' 2>/dev/null) || _min_line=""
+    # Filter to ZFS variants (both `ZFS` and `ZFS_THIN`) so DISKLESS
+    # placeholders and any future non-ZFS driver are skipped, and to pools
+    # that report a free capacity at all, or `sort -n` would rank a missing
+    # one ahead of real numbers. The read keeps its own status: piped
+    # straight into `head` it took head's, so a failed read, a 403 and a
+    # pool that is genuinely full all looked alike.
+    _rows_rc=0
+    _rows=$(_cozy_pool_free_rows 2>/dev/null) || _rows_rc=$?
+    _min_line=""
+    if [ "$_rows_rc" -eq 0 ]; then
+      _min_line=$(printf '%s\n' "$_rows" | grep . | sort -n | head -n 1)
+    fi
     _min_kib="${_min_line%%:*}"
     _min_node="${_min_line#*:}"
     if [ -n "$_min_kib" ] && [ "$_min_kib" -ge "$_min_free_kib" ] 2>/dev/null; then
-      echo "» LINSTOR ZFS pool free: smallest satellite ${_min_node} has $(( _min_kib / 1024 / 1024 )) GiB (>= ${_min_free_gib} GiB threshold)"
+      echo "» ZFS pool free: smallest satellite ${_min_node} has $(( _min_kib / 1024 / 1024 )) GiB (>= ${_min_free_gib} GiB threshold)"
       return 0
     fi
     if [ "$(date +%s)" -ge "$_deadline" ]; then
-      echo "» ERROR: LINSTOR ZFS pool free did not reach ${_min_free_gib} GiB on every satellite within ${_timeout}s (smallest observed: ${_min_kib:-unknown} KiB on ${_min_node:-unknown})" >&2
+      echo "» ERROR: ZFS pool free did not reach ${_min_free_gib} GiB on every satellite within ${_timeout}s (smallest observed: ${_min_kib:-unknown} KiB on ${_min_node:-unknown}; last read exited ${_rows_rc})" >&2
       _pool_diag_rc=0
-      _pool_diag=$(kubectl -n cozy-linstor exec deploy/linstor-controller -- linstor --no-color sp l 2>&1) || _pool_diag_rc=$?
+      _pool_diag=$(_cozy_pool_diagnostics) || _pool_diag_rc=$?
       if [ "$_pool_diag_rc" -ne 0 ]; then
         echo "  linstor-pool: diagnostic read failed with exit $_pool_diag_rc" >&2
       fi
@@ -519,19 +699,34 @@ _cozy_linstor_pool_baseline_file() {
 # `data-srvN` in container mode, where every node's pool is imported into one
 # shared kernel. Every read carries its own ceiling, so a wedged controller or
 # satellite fails the poll within 35s instead of holding the caller for good.
+#
+# On the blockstor backend the pools are StoragePool objects rather than
+# controller rows, the zpool is whichever StorDriver property names it, and the
+# satellite is blockstor's own DaemonSet.
 _cozy_linstor_pool_datasets() {
-  _pools=$(timeout -k 5 30 kubectl -n cozy-linstor exec deploy/linstor-controller -- sh -c '
-    linstor --machine-readable sp l 2>/dev/null |
-    jq -r "first | .[] | select(.provider_kind | test(\"^ZFS\")) | \"\(.node_name) \(.props[\"StorDriver/StorPoolName\"] // \"\")\""
-  ' 2>/dev/null) || return 1
+  _backend=$(_cozy_storage_backend) || return 1
+  if [ "$_backend" = blockstor ]; then
+    _pools_json=$(timeout -k 5 30 kubectl get storagepools.blockstor.org --request-timeout=20s -o json 2>/dev/null) || return 1
+    _pools=$(printf '%s\n' "$_pools_json" |
+      jq -r '.items[] | select(.spec.providerKind | test("^ZFS")) | "\(.spec.nodeName) \(.spec.props["StorDriver/StorPoolName"] // .spec.props["StorDriver/ZPoolThin"] // .spec.props["StorDriver/ZPool"] // "")"') || return 1
+    _satellite_selector=app=blockstor-satellite
+    _satellite_container=satellite
+  else
+    _pools=$(timeout -k 5 30 kubectl -n cozy-linstor exec deploy/linstor-controller -- sh -c '
+      linstor --machine-readable sp l 2>/dev/null |
+      jq -r "first | .[] | select(.provider_kind | test(\"^ZFS\")) | \"\(.node_name) \(.props[\"StorDriver/StorPoolName\"] // \"\")\""
+    ' 2>/dev/null) || return 1
+    _satellite_selector=app.kubernetes.io/component=linstor-satellite
+    _satellite_container=linstor-satellite
+  fi
   [ -n "$_pools" ] || return 1
-  _satellites=$(timeout -k 5 30 kubectl -n cozy-linstor get pods -l app.kubernetes.io/component=linstor-satellite \
+  _satellites=$(timeout -k 5 30 kubectl -n cozy-linstor get pods -l "$_satellite_selector" \
     -o jsonpath='{range .items[*]}{.spec.nodeName} {.metadata.name}{"\n"}{end}' 2>/dev/null) || return 1
   while read -r _node _zpool; do
     [ -n "$_node" ] && [ -n "$_zpool" ] || return 1
     _pod=$(printf '%s\n' "$_satellites" | awk -v node="$_node" '$1 == node { print $2; exit }')
     [ -n "$_pod" ] || return 1
-    _datasets=$(timeout -k 5 30 kubectl -n cozy-linstor exec "$_pod" --container=linstor-satellite -- \
+    _datasets=$(timeout -k 5 30 kubectl -n cozy-linstor exec "$_pod" --container="$_satellite_container" -- \
       zfs list -H -o name -t filesystem,volume,snapshot -r "$_zpool" </dev/null 2>/dev/null) || return 1
     [ -n "$_datasets" ] || return 1
     printf '%s\n' "$_datasets" | awk -v node="$_node" '{ print node " " $0 }'
@@ -673,6 +868,11 @@ cozy_cleanup() {
   # TRIGGERS KubeVirt VM teardown + PVC release. Block until the worker VMs,
   # VMIs (guest RAM) and disk PVCs are actually gone so the next tenant test
   # starts on a freed sandbox -- the root cause of the node-join flake.
+  if [ -n "${test_name}" ] && [ "$child_drained" -eq 1 ]; then
+    if ! cozy_wait_etcd_reaped "${test_name}" 180; then
+      cleanup_failed=1
+    fi
+  fi
   if [ -n "${test_name}" ]; then
     if ! cozy_wait_tenant_drained "${test_name}" 300; then
       echo "» ERROR: scoped tenant resources did not drain" >&2
@@ -5236,6 +5436,11 @@ cozy_guard_helmrelease() {
   # cannot be applied to the addons.
   local _strategy_required="${3:-}"
   local _probe _strategy _history _ready _read_rc
+  if [ "$#" -gt 3 ]; then
+    shift 3
+  else
+    shift "$#"
+  fi
   _cozy_guard_read_bounds
   # Readiness rides in the same get as the strategy, and both are read before
   # the history, because the opposite order observes the two in the order that
@@ -5259,8 +5464,8 @@ cozy_guard_helmrelease() {
   # below fails the run on with the wrong explanation. One round-trip wide, and
   # nothing here can close it - what the order buys is the truncation half.
   _read_rc=0
-  _probe=$(_cozy_guard_kubectl get hr -n "$_ns" "${_hr}" \
-    -o jsonpath='{.spec.install.strategy.name}@{.status.conditions[?(@.type=="Ready")].status}') || _read_rc=$?
+  _probe=$(_cozy_guard_kubectl "$@" get hr --namespace "$_ns" "${_hr}" \
+    --output jsonpath='{.spec.install.strategy.name}@{.status.conditions[?(@.type=="Ready")].status}') || _read_rc=$?
   if [ "${_read_rc}" -ne 0 ]; then
     echo "Reading .spec.install.strategy.name and the Ready condition of ${_hr} failed - $(_cozy_guard_read_failure "${_read_rc}")." >&2
     return 1
@@ -5271,8 +5476,8 @@ cozy_guard_helmrelease() {
   # the value internal/fluxcontract runs against the upstream Flux type; a
   # literal written out here would not be covered by it.
   _read_rc=0
-  _history=$(_cozy_guard_kubectl get hr -n "$_ns" "${_hr}" \
-    -o"jsonpath=${HELMRELEASE_HISTORY_JSONPATH}") || _read_rc=$?
+  _history=$(_cozy_guard_kubectl "$@" get hr --namespace "$_ns" "${_hr}" \
+    --output "jsonpath=${HELMRELEASE_HISTORY_JSONPATH}") || _read_rc=$?
   if [ "${_read_rc}" -ne 0 ]; then
     echo "Reading .status.history of ${_hr} failed - $(_cozy_guard_read_failure "${_read_rc}")." >&2
     return 1
@@ -5294,7 +5499,7 @@ cozy_guard_helmrelease() {
   # same rename empties the field on every release at once.
   if [ -n "${_strategy_required}" ] && [ -z "${_strategy}" ]; then
     echo "spec.install.strategy.name of ${_hr} came back empty, and this release always carries one: the aggregated apiserver stamps RetryOnFailure on the HelmRelease of every Application it serves. An empty value is therefore the read rather than the object, and it is the lenient reading - every footprint below would be reported as a note instead of failing the run. Check the field against the helm-controller version in go.mod before looking at the release." >&2
-    _cozy_guard_kubectl -n "$_ns" describe hr "${_hr}" >&2
+    _cozy_guard_kubectl "$@" --namespace "$_ns" describe hr "${_hr}" >&2
     return 1
   fi
   # A value that is not empty but not RetryOnFailure is the other way into the
@@ -5302,7 +5507,7 @@ cozy_guard_helmrelease() {
   # is a NOTE, and on the parent that cycle is what this guard exists to fail.
   if [ -n "${_strategy_required}" ] && [ "${_strategy}" != "RetryOnFailure" ]; then
     echo "spec.install.strategy.name of ${_hr} is ${_strategy}, and this release always carries RetryOnFailure: the aggregated apiserver stamps it on the HelmRelease of every Application it serves. Any other strategy means the stamp is gone, and every footprint below would be reported as a note instead of failing the run." >&2
-    _cozy_guard_kubectl -n "$_ns" describe hr "${_hr}" >&2
+    _cozy_guard_kubectl "$@" --namespace "$_ns" describe hr "${_hr}" >&2
     return 1
   fi
   # An empty history is read against this release's own readiness. A Ready
@@ -5317,7 +5522,7 @@ cozy_guard_helmrelease() {
   if [ -z "${_history}" ]; then
     if [ "${_ready}" = "True" ]; then
       echo "Unexpected empty .status.history on Ready HelmRelease ${_hr} - Flux API shape may have changed." >&2
-      _cozy_guard_kubectl -n "$_ns" describe hr "${_hr}" >&2
+      _cozy_guard_kubectl "$@" --namespace "$_ns" describe hr "${_hr}" >&2
       return 1
     fi
     echo "» ${_hr} is not Ready and has no release history - no completed helm action to judge, not inspected"
@@ -5338,7 +5543,7 @@ cozy_guard_helmrelease() {
   # the strategy too and is pinned by csi_proxmox_install_retry_test.yaml.
   if [ "${_strategy}" = "RetryOnFailure" ]; then
     echo "HelmRelease ${_hr} carries a failed or uninstalled Snapshot, and its install strategy is RetryOnFailure, which retries a failed action in place instead of remediating it. An action on this release failed during the run; the release may have recovered on a retry since, and the failure is still the finding. On the tenant cilium the cause can sit outside the chart: its operator Deployment cannot schedule before a worker registers, so workers arriving more than two 10m install timeouts after the install started leave this Snapshot while still inside the node-join deadline. Compare the Snapshot times below with when the first node turned Ready before looking at the release." >&2
-    _cozy_guard_kubectl -n "$_ns" describe hr "${_hr}" >&2
+    _cozy_guard_kubectl "$@" --namespace "$_ns" describe hr "${_hr}" >&2
     return 1
   fi
   # Readiness decides the tense: a release that is not Ready carries its
@@ -5380,7 +5585,7 @@ cozy_addon_helmrelease_names() {
   # empty-selection check below reports.
   _addon_hrs=$(printf '%s\n' "${_all_hrs}" | awk -v p="${_prefix}" 'index($0, p) == 1')
   if [ -z "${_addon_hrs}" ]; then
-    echo "No addon HelmReleases matched ${_prefix}* in ${_ns}. Either the parent has not created them yet, which is what this means on a failure path that ran before it was Ready, or this prefix no longer selects them, or the chart stopped rendering them - they are gated on _namespace.etcd and on their own addons.<name>.enabled in packages/apps/kubernetes/templates/helmreleases/." >&2
+    echo "No addon HelmReleases matched ${_prefix}* in ${_ns}. Either the parent has not created them yet, which is what this means on a failure path that ran before it was Ready, or this prefix no longer selects them, or the chart stopped rendering them - each is gated on its own addons.<name>.enabled in packages/apps/kubernetes/templates/helmreleases/." >&2
     printf '%s\n' "${_all_hrs}" >&2
     return 1
   fi
@@ -5613,6 +5818,7 @@ run_kubernetes_test() {
     # The previous-version suite leaves it empty because OIDC is feature
     # coverage, not a compatibility matrix that justifies another upgrade.
     local enable_oidc="${5:-}"
+    local toggle_monitoring_agents="${6:-}"
     # The previous suite's baseline must not survive into this suite's cleanup
     # when this run fails before recording its own.
     rm -f -- "$(_cozy_linstor_pool_baseline_file)" || return 1
@@ -5702,8 +5908,9 @@ YAML
 
   # Point worker DataVolume imports at the in-sandbox Talos OS image cache when it
   # is up, falling back to the public factory otherwise. Worker image pulls use
-  # the chart's public-registry default. Emitted right under spec: as
-  # `talos: { imageFactoryURL: ... }`, or nothing when the default applies.
+  # the chart's public-registry default. Emitted right under spec: of the
+  # KubernetesNodes pool below as `talos: { imageFactoryURL: ... }`, or nothing
+  # when the default applies. The Kubernetes CR takes no worker image field.
   local talos_block
   talos_block=$(talos_spec_block)
 
@@ -5714,7 +5921,6 @@ metadata:
   name: "${test_name}"
   namespace: tenant-test
 spec:
-${talos_block}
 ${oidc_block}
   addons:
     certManager:
@@ -6407,7 +6613,10 @@ EOF
   fi
 
   # Wait for all machine deployment replicas to be ready (timeout after 10 minutes)
-  kubectl wait machinedeployment kubernetes-${test_name}-md0 -n tenant-test --timeout=10m --for=jsonpath='{.status.v1beta2.readyReplicas}'=2
+  # Named at v1beta1: status.v1beta2.readyReplicas exists only there, and a bare
+  # resource name follows whichever version the cluster prefers, which is
+  # v1beta2 from Cluster API v1.11. v1beta1 is served until v1.16.
+  kubectl wait machinedeployments.v1beta1.cluster.x-k8s.io kubernetes-${test_name}-md0 -n tenant-test --timeout=10m --for=jsonpath='{.status.v1beta2.readyReplicas}'=2
 
   for component in cilium coredns csi vsnap-crd; do
       kubectl wait hr "kubernetes-${test_name}-${component}" -n tenant-test --timeout=5m --for=condition=ready
@@ -6639,6 +6848,8 @@ EOF
   # guard below would have read is printed anyway.
   kubectl wait hr -n tenant-test "kubernetes-${test_name}" --timeout=5m --for=condition=ready
 
+  cozy_assert_own_etcd "${test_name}"
+
   # The two old OIDC suites created control-plane-only clusters whose useful
   # assertions took seconds and whose pre-delete hooks then spent two full
   # 120s waits trying to uninstall child releases without a worker. Reuse the
@@ -6650,6 +6861,11 @@ EOF
     cozy_assert_oidc_system "${test_name}"
     echo "Switching the running tenant cluster to OIDC CustomConfig mode..."
     cozy_switch_and_assert_oidc_custom_config "${test_name}"
+  fi
+
+  if [ "${toggle_monitoring_agents}" = "true" ]; then
+    echo "Turning Monitoring Agents on and off on the running tenant cluster..."
+    cozy_assert_monitoring_agents_removal "${test_name}"
   fi
 
   # Guard: neither the parent HelmRelease nor the addon releases it installs that
@@ -6795,8 +7011,7 @@ EOF
   # Server-side dry-run executes Helm `lookup` against the live cluster and
   # renders the real storageClasses map. rc is captured separately (no pipe) so
   # the management-cluster state is always restored before any assertion exits.
-  # The release namespace must be a valid tenant identifier (the chart's
-  # dashboard-resourcemap template enforces this), so render under tenant-test.
+  # Render under tenant-test, the kind of namespace a tenant release lives in.
   #
   # `|| rc=$?` rather than a bare assignment followed by `rc=$?`: the caller runs
   # under `set -e`, so a failed render would exit the function on the assignment
