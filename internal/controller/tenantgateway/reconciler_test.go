@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -39,7 +40,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
-	gatewayv1alpha2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	gatewayv1alpha1 "github.com/cozystack/cozystack/api/gateway/v1alpha1"
@@ -60,9 +60,6 @@ func newScheme(t *testing.T) *runtime.Scheme {
 	}
 	if err := gatewayv1.Install(s); err != nil {
 		t.Fatalf("gateway v1 scheme: %v", err)
-	}
-	if err := gatewayv1alpha2.Install(s); err != nil {
-		t.Fatalf("gateway v1alpha2 scheme: %v", err)
 	}
 	if err := gatewayv1beta1.Install(s); err != nil {
 		t.Fatalf("gateway v1beta1 scheme: %v", err)
@@ -1813,9 +1810,9 @@ func TestReconcile_HTTP01CollectsHostnamesFromInheritingChildNamespaces(t *testi
 // the SAN-expansion contract: when a tenant inherits this Gateway's
 // publishing layer (its namespace is labelled namespace.cozystack.
 // io/gateway=<owner>), the wildcard Certificate that the owner
-// issues for DNS-01 mode must also cover the child's apex —
-// <child-apex> and *.<child-apex>. Let's Encrypt wildcards are
-// single-level, so the parent's `*.<apex>` does not match a child
+// issues for DNS-01 mode must also cover the child's apex and
+// *.<child-apex>. Let's Encrypt wildcards are single-level, so the
+// parent's `*.<apex>` does not match a child
 // hostname `harbor.alice.example.com` (two labels deep). Without
 // SAN expansion the inheritance flow renders Gateway listeners
 // referencing a cert that fails the SNI handshake — silently in
@@ -1882,7 +1879,6 @@ func TestReconcile_DNS01WildcardCertCoversInheritingChildApexes(t *testing.T) {
 	want := map[string]bool{
 		"example.org":         false,
 		"*.example.org":       false,
-		"alice.example.org":   false,
 		"*.alice.example.org": false,
 	}
 	for _, n := range cert.Spec.DNSNames {
@@ -1894,6 +1890,9 @@ func TestReconcile_DNS01WildcardCertCoversInheritingChildApexes(t *testing.T) {
 		if !seen {
 			t.Errorf("missing DNS name %q in cert.spec.dnsNames=%v", n, cert.Spec.DNSNames)
 		}
+	}
+	if containsString(cert.Spec.DNSNames, "alice.example.org") {
+		t.Errorf("cert.spec.dnsNames=%v lists alice.example.org, which *.example.org already covers; Let's Encrypt refuses such an order", cert.Spec.DNSNames)
 	}
 }
 
@@ -2782,14 +2781,14 @@ const tlsRouteBackendName = "backend"
 // Counterpart to httpRouteAttached: a passthrough listener accepts
 // TLSRoute alone, so this is the only shape that reaches the TLSRoute
 // branch of collectHostnameClaims.
-func tlsRouteAttached(name, ns, hostname, sectionName, parentNs string) *gatewayv1alpha2.TLSRoute {
+func tlsRouteAttached(name, ns, hostname, sectionName, parentNs string) *gatewayv1.TLSRoute {
 	gwGroup := gatewayv1.Group(gatewayv1.GroupName)
 	gwKind := gatewayv1.Kind("Gateway")
 	gwNs := gatewayv1.Namespace(parentNs)
 	section := gatewayv1.SectionName(sectionName)
-	return &gatewayv1alpha2.TLSRoute{
+	return &gatewayv1.TLSRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-		Spec: gatewayv1alpha2.TLSRouteSpec{
+		Spec: gatewayv1.TLSRouteSpec{
 			CommonRouteSpec: gatewayv1.CommonRouteSpec{
 				ParentRefs: []gatewayv1.ParentReference{
 					{
@@ -2802,8 +2801,8 @@ func tlsRouteAttached(name, ns, hostname, sectionName, parentNs string) *gateway
 				},
 			},
 			Hostnames: []gatewayv1.Hostname{gatewayv1.Hostname(hostname)},
-			Rules: []gatewayv1alpha2.TLSRouteRule{
-				{BackendRefs: []gatewayv1alpha2.BackendRef{tlsBackendRef(tlsRouteBackendName, "")}},
+			Rules: []gatewayv1.TLSRouteRule{
+				{BackendRefs: []gatewayv1.BackendRef{tlsBackendRef(tlsRouteBackendName, "")}},
 			},
 		},
 	}
@@ -2813,11 +2812,11 @@ func tlsRouteAttached(name, ns, hostname, sectionName, parentNs string) *gateway
 // meaning the route's own namespace — the distinction the reference
 // rules turn on, since a ref that names no namespace can never need a
 // ReferenceGrant.
-func tlsBackendRef(name, namespace string) gatewayv1alpha2.BackendRef {
+func tlsBackendRef(name, namespace string) gatewayv1.BackendRef {
 	svcGroup := gatewayv1.Group("")
 	svcKind := gatewayv1.Kind("Service")
 	port := gatewayv1.PortNumber(443)
-	ref := gatewayv1alpha2.BackendRef{
+	ref := gatewayv1.BackendRef{
 		BackendObjectReference: gatewayv1.BackendObjectReference{
 			Group: &svcGroup,
 			Kind:  &svcKind,
@@ -2834,7 +2833,7 @@ func tlsBackendRef(name, namespace string) gatewayv1alpha2.BackendRef {
 
 // passthroughTLSRoute is a TLSRoute attached by name to the listener a
 // tlsPassthroughServices or tlsPassthroughListeners entry renders.
-func passthroughTLSRoute(name, ns, hostname, entry string) *gatewayv1alpha2.TLSRoute {
+func passthroughTLSRoute(name, ns, hostname, entry string) *gatewayv1.TLSRoute {
 	return tlsRouteAttached(name, ns, hostname, passthroughListenerPrefix+entry, "tenant-foo")
 }
 
@@ -3522,7 +3521,7 @@ func TestReconcile_WithdrawnHostnameIsReportedOnTheRoute(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, route, claimant).
-		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -3623,7 +3622,7 @@ func TestReconcile_WithdrawnHostnameOutranksTheHostnameRace(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, winner, loser, claimant).
-		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -3720,7 +3719,7 @@ func TestReconcile_TLSRouteLoserOnAPassthroughHostnameKeepsItsConflict(t *testin
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, platform, hijack).
-		WithStatusSubresource(tgw, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -3730,7 +3729,7 @@ func TestReconcile_TLSRouteLoserOnAPassthroughHostnameKeepsItsConflict(t *testin
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "api-hijack", Namespace: "tenant-bar"}, got); err != nil {
 		t.Fatalf("get losing TLSRoute: %v", err)
 	}
@@ -3907,7 +3906,7 @@ func TestReconcile_TLSRouteVerdictTable(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			got := &gatewayv1alpha2.TLSRoute{}
+			got := &gatewayv1.TLSRoute{}
 			if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: tc.namespace}, got); err != nil {
 				t.Fatalf("get route: %v", err)
 			}
@@ -4497,7 +4496,7 @@ func TestReconcile_WildcardClaimAttachableOnAServiceListenerIsNotRefused(t *test
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "wild", Namespace: "default"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -4562,7 +4561,7 @@ func TestReconcile_UnansweredNameDoesNotDenyAListenerTheRouteNamed(t *testing.T)
 			c := fake.NewClientBuilder().
 				WithScheme(s).
 				WithObjects(tgw.DeepCopy(), route).
-				WithStatusSubresource(tgw, &gatewayv1alpha2.TLSRoute{}).
+				WithStatusSubresource(tgw, &gatewayv1.TLSRoute{}).
 				Build()
 
 			r := &Reconciler{Client: c, Scheme: s}
@@ -4572,7 +4571,7 @@ func TestReconcile_UnansweredNameDoesNotDenyAListenerTheRouteNamed(t *testing.T)
 				t.Fatalf("unexpected error: %v", err)
 			}
 
-			got := &gatewayv1alpha2.TLSRoute{}
+			got := &gatewayv1.TLSRoute{}
 			if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: "tenant-foo"}, got); err != nil {
 				t.Fatalf("get route: %v", err)
 			}
@@ -4673,7 +4672,7 @@ func TestReconcile_LoserWithABogusSectionStillHearsItLost(t *testing.T) {
 
 	read := func(name, ns string) *metav1.Condition {
 		t.Helper()
-		got := &gatewayv1alpha2.TLSRoute{}
+		got := &gatewayv1.TLSRoute{}
 		if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: ns}, got); err != nil {
 			t.Fatalf("get %s/%s: %v", ns, name, err)
 		}
@@ -4739,7 +4738,7 @@ func TestReconcile_UnservableSectionDoesNotTakeTheHostnameFromAWorkingRoute(t *t
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "zzz", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -4795,7 +4794,7 @@ func TestReconcile_UnservableSectionDoesNotTakeAServiceHostname(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "zzz", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -4868,7 +4867,7 @@ func TestReconcile_TenantTLSRouteWinsAgainstOneTheListenerRefuses(t *testing.T) 
 
 	read := func(name, ns string) *metav1.Condition {
 		t.Helper()
-		got := &gatewayv1alpha2.TLSRoute{}
+		got := &gatewayv1.TLSRoute{}
 		if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: ns}, got); err != nil {
 			t.Fatalf("get %s/%s: %v", ns, name, err)
 		}
@@ -5074,7 +5073,7 @@ func TestReconcile_WithdrawalMessageIsStableAcrossReconciles(t *testing.T) {
 				}
 				var msg string
 				if tc.tlsRoute {
-					got := &gatewayv1alpha2.TLSRoute{}
+					got := &gatewayv1.TLSRoute{}
 					if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: tc.routeNS}, got); err != nil {
 						t.Fatalf("pass %d: get route: %v", pass, err)
 					}
@@ -5149,7 +5148,7 @@ func TestReconcile_PinnedSectionMismatchIsNotCalledANamespaceRefusal(t *testing.
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, route).
-		WithStatusSubresource(tgw, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -5159,7 +5158,7 @@ func TestReconcile_PinnedSectionMismatchIsNotCalledANamespaceRefusal(t *testing.
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -5221,7 +5220,7 @@ func TestReconcile_RefusedNamespaceDoesNotSpeakForAnUnservedName(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, route).
-		WithStatusSubresource(tgw, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -5231,7 +5230,7 @@ func TestReconcile_RefusedNamespaceDoesNotSpeakForAnUnservedName(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "both", Namespace: "tenant-bar"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -5304,7 +5303,7 @@ func TestReconcile_TwoRefusedRoutesHearTheRefusalNotEachOther(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "pg-b", Namespace: "tenant-bar"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -5369,7 +5368,7 @@ func TestReconcile_SameNamespaceTLSRoutesDoNotConflictAfterTheRecount(t *testing
 	}
 
 	for _, name := range []string{"aaa", "bbb"} {
-		got := &gatewayv1alpha2.TLSRoute{}
+		got := &gatewayv1.TLSRoute{}
 		if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: "tenant-bar"}, got); err != nil {
 			t.Fatalf("get %s: %v", name, err)
 		}
@@ -5418,7 +5417,7 @@ func TestReconcile_RefusedNamespaceDoesNotOutrankALostRace(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, platform, hijack).
-		WithStatusSubresource(tgw, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -5428,7 +5427,7 @@ func TestReconcile_RefusedNamespaceDoesNotOutrankALostRace(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "api-hijack", Namespace: "tenant-bar"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -5512,7 +5511,7 @@ func TestReconcile_TLSRouteOutsideTheTenantOnANativePortHostnameIsRefused(t *tes
 		t.Fatalf("no tls-postgres listener rendered: %+v", gw.Spec.Listeners)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "pg", Namespace: "default"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -5584,7 +5583,7 @@ func TestReconcile_TwoTLSRoutesOnAnUnansweredHostnameBothHearTheSameThing(t *tes
 		{Name: "aaa", Namespace: "cozy-public"},
 		{Name: "zzz", Namespace: "tenant-foo"},
 	} {
-		got := &gatewayv1alpha2.TLSRoute{}
+		got := &gatewayv1.TLSRoute{}
 		if err := c.Get(context.TODO(), want, got); err != nil {
 			t.Fatalf("get %s: %v", want, err)
 		}
@@ -5654,7 +5653,7 @@ func TestReconcile_TLSRouteKeepsAcceptedWhenAnHTTPRouteWinsAPassthroughName(t *t
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "kubernetes-api", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get served TLSRoute: %v", err)
 	}
@@ -5708,7 +5707,7 @@ func TestReconcile_RouteLosingOneHostnameAndWithdrawnOnAnother(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, winner, mixed, claimant).
-		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -5808,7 +5807,7 @@ func TestReconcile_RepeatedHostnameIsNamedOnce(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, route, claimant).
-		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -5985,7 +5984,7 @@ func TestReconcile_TLSRouteWithoutPassthroughListenerTerminatesNothing(t *testin
 	// with ResolvedRefs=False, so the operator had one object saying the
 	// route was going nowhere. Withdrawing the listener takes that away,
 	// and the route condition is the only place left to put it back.
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "orphan", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -6111,7 +6110,7 @@ func TestReconcile_TLSRouteGetsRouteParentStatus(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "postgres", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get TLSRoute: %v", err)
 	}
@@ -9122,9 +9121,9 @@ func TestReconcile_SwitchToEdgeModeWithdrawsTLSRouteAcceptance(t *testing.T) {
 	}
 	section := gatewayv1.SectionName("tls-api")
 	parentNs := gatewayv1.Namespace("tenant-root")
-	route := &gatewayv1alpha2.TLSRoute{
+	route := &gatewayv1.TLSRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "kubernetes-api", Namespace: "default"},
-		Spec: gatewayv1alpha2.TLSRouteSpec{
+		Spec: gatewayv1.TLSRouteSpec{
 			CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
 				Group:       ptrGroup(gatewayv1.GroupName),
 				Kind:        ptrKind("Gateway"),
@@ -9132,7 +9131,7 @@ func TestReconcile_SwitchToEdgeModeWithdrawsTLSRouteAcceptance(t *testing.T) {
 				Namespace:   &parentNs,
 				SectionName: &section,
 			}}},
-			Hostnames: []gatewayv1alpha2.Hostname{"api.example.org"},
+			Hostnames: []gatewayv1.Hostname{"api.example.org"},
 		},
 	}
 	// A route from a namespace that may not attach here: the switch
@@ -9143,7 +9142,7 @@ func TestReconcile_SwitchToEdgeModeWithdrawsTLSRouteAcceptance(t *testing.T) {
 	c := fake.NewClientBuilder().
 		WithScheme(s).
 		WithObjects(tgw, route, foreign).
-		WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1alpha2.TLSRoute{}).
+		WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1.TLSRoute{}).
 		Build()
 
 	r := &Reconciler{Client: c, Scheme: s}
@@ -9190,14 +9189,14 @@ func TestReconcile_SwitchToEdgeModeWithdrawsTLSRouteAcceptance(t *testing.T) {
 	// Withdrawal joins the same idempotency contract as every other
 	// status write here: a quiescent reconcile must not bump the
 	// resourceVersion, or the Owns/Watches re-trigger never settles.
-	before := &gatewayv1alpha2.TLSRoute{}
+	before := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "kubernetes-api", Namespace: "default"}, before); err != nil {
 		t.Fatalf("get TLSRoute: %v", err)
 	}
 	if _, err := r.Reconcile(context.TODO(), req); err != nil {
 		t.Fatalf("second edge reconcile: %v", err)
 	}
-	after := &gatewayv1alpha2.TLSRoute{}
+	after := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "kubernetes-api", Namespace: "default"}, after); err != nil {
 		t.Fatalf("get TLSRoute: %v", err)
 	}
@@ -9244,9 +9243,9 @@ func TestReconcile_LeavingEdgeForAWildcardModeClearsTheWithdrawal(t *testing.T) 
 			}
 			section := gatewayv1.SectionName("tls-api")
 			parentNs := gatewayv1.Namespace("tenant-root")
-			route := &gatewayv1alpha2.TLSRoute{
+			route := &gatewayv1.TLSRoute{
 				ObjectMeta: metav1.ObjectMeta{Name: "kubernetes-api", Namespace: "default"},
-				Spec: gatewayv1alpha2.TLSRouteSpec{
+				Spec: gatewayv1.TLSRouteSpec{
 					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
 						Group:       ptrGroup(gatewayv1.GroupName),
 						Kind:        ptrKind("Gateway"),
@@ -9254,13 +9253,13 @@ func TestReconcile_LeavingEdgeForAWildcardModeClearsTheWithdrawal(t *testing.T) 
 						Namespace:   &parentNs,
 						SectionName: &section,
 					}}},
-					Hostnames: []gatewayv1alpha2.Hostname{"api.example.org"},
+					Hostnames: []gatewayv1.Hostname{"api.example.org"},
 				},
 			}
 			c := fake.NewClientBuilder().
 				WithScheme(s).
 				WithObjects(tgw, route).
-				WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1alpha2.TLSRoute{}).
+				WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1.TLSRoute{}).
 				Build()
 
 			r := &Reconciler{Client: c, Scheme: s}
@@ -9300,14 +9299,14 @@ func TestReconcile_LeavingEdgeForAWildcardModeClearsTheWithdrawal(t *testing.T) 
 				t.Errorf("the withdrawal must not survive a switch back to %s, got %+v", tc.name, cond)
 			}
 
-			before := &gatewayv1alpha2.TLSRoute{}
+			before := &gatewayv1.TLSRoute{}
 			if err := c.Get(context.TODO(), types.NamespacedName{Name: "kubernetes-api", Namespace: "default"}, before); err != nil {
 				t.Fatalf("get TLSRoute: %v", err)
 			}
 			if _, err := r.Reconcile(context.TODO(), req); err != nil {
 				t.Fatalf("second %s reconcile: %v", tc.name, err)
 			}
-			after := &gatewayv1alpha2.TLSRoute{}
+			after := &gatewayv1.TLSRoute{}
 			if err := c.Get(context.TODO(), types.NamespacedName{Name: "kubernetes-api", Namespace: "default"}, after); err != nil {
 				t.Fatalf("get TLSRoute: %v", err)
 			}
@@ -9358,9 +9357,9 @@ func TestReconcile_HostnameLessTLSRouteIsNotWithdrawn(t *testing.T) {
 			}
 			section := gatewayv1.SectionName(tc.section)
 			parentNs := gatewayv1.Namespace("tenant-root")
-			route := &gatewayv1alpha2.TLSRoute{
+			route := &gatewayv1.TLSRoute{
 				ObjectMeta: metav1.ObjectMeta{Name: "kubernetes-api", Namespace: "default"},
-				Spec: gatewayv1alpha2.TLSRouteSpec{
+				Spec: gatewayv1.TLSRouteSpec{
 					CommonRouteSpec: gatewayv1.CommonRouteSpec{ParentRefs: []gatewayv1.ParentReference{{
 						Group:       ptrGroup(gatewayv1.GroupName),
 						Kind:        ptrKind("Gateway"),
@@ -9373,7 +9372,7 @@ func TestReconcile_HostnameLessTLSRouteIsNotWithdrawn(t *testing.T) {
 			c := fake.NewClientBuilder().
 				WithScheme(s).
 				WithObjects(tgw, route).
-				WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1alpha2.TLSRoute{}).
+				WithStatusSubresource(tgw, &gatewayv1.Gateway{}, &gatewayv1.TLSRoute{}).
 				Build()
 
 			r := &Reconciler{Client: c, Scheme: s}
@@ -9458,7 +9457,7 @@ func TestRemoveRouteParentStatus(t *testing.T) {
 // wrote on the named TLSRoute, or nil when it wrote none.
 func ourAcceptedCondition(t *testing.T, c client.Client, name, ns string) *metav1.Condition {
 	t.Helper()
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: name, Namespace: ns}, got); err != nil {
 		t.Fatalf("get TLSRoute %s/%s: %v", ns, name, err)
 	}
@@ -9682,7 +9681,7 @@ func TestReconcile_SectionNamingNoRenderedListenerIsNoMatchingParent(t *testing.
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -9732,7 +9731,7 @@ func TestReconcile_SectionNamingATerminateListenerKeepsItsSilence(t *testing.T) 
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "r", Namespace: "tenant-foo"}, got); err != nil {
 		t.Fatalf("get route: %v", err)
 	}
@@ -9873,7 +9872,7 @@ func TestReconcile_WildcardHTTPRouteHostnameIsRefusedUnderHTTP01(t *testing.T) {
 			c := fake.NewClientBuilder().
 				WithScheme(s).
 				WithObjects(objs...).
-				WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1alpha2.TLSRoute{}).
+				WithStatusSubresource(tgw, &gatewayv1.HTTPRoute{}, &gatewayv1.TLSRoute{}).
 				Build()
 
 			r := &Reconciler{Client: c, Scheme: s}
@@ -9939,7 +9938,7 @@ func TestReconcile_WildcardHTTPRouteHostnameIsRefusedUnderHTTP01(t *testing.T) {
 				t.Errorf("message names %s, which is served: %q", tc.kept, cond.Message)
 			}
 			if tc.tlsWildcard {
-				got := &gatewayv1alpha2.TLSRoute{}
+				got := &gatewayv1.TLSRoute{}
 				if err := c.Get(context.TODO(), types.NamespacedName{Name: "wild-tls", Namespace: "tenant-foo"}, got); err != nil {
 					t.Fatalf("get TLSRoute: %v", err)
 				}
@@ -10058,7 +10057,7 @@ func TestReconcile_FatalRouteStatusWriteFailsTheReconcile(t *testing.T) {
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
 				if route, isRoute := obj.(*gatewayv1.HTTPRoute); isRoute && route.Name == "stuck" {
-					return apierrors.NewInvalid(gatewayv1.SchemeGroupVersion.WithKind("HTTPRoute").GroupKind(), route.Name, nil)
+					return apierrors.NewInvalid(schema.GroupKind{Group: gatewayv1.GroupName, Kind: "HTTPRoute"}, route.Name, nil)
 				}
 				return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
 			},
@@ -10170,8 +10169,8 @@ func TestReconcile_RetryableTLSRouteWithdrawalWriteRequeuesWithoutFailing(t *tes
 		WithStatusSubresource(tgw, stuck, other).
 		WithInterceptorFuncs(interceptor.Funcs{
 			SubResourceUpdate: func(ctx context.Context, cl client.Client, subResourceName string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-				if route, isRoute := obj.(*gatewayv1alpha2.TLSRoute); isRoute && route.Name == "stuck" {
-					return apierrors.NewConflict(gatewayv1alpha2.Resource("tlsroutes"), route.Name, errors.New("the object has been modified"))
+				if route, isRoute := obj.(*gatewayv1.TLSRoute); isRoute && route.Name == "stuck" {
+					return apierrors.NewConflict(gatewayv1.Resource("tlsroutes"), route.Name, errors.New("the object has been modified"))
 				}
 				return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
 			},
@@ -10187,7 +10186,7 @@ func TestReconcile_RetryableTLSRouteWithdrawalWriteRequeuesWithoutFailing(t *tes
 	if result.RequeueAfter <= 0 {
 		t.Error("result.RequeueAfter = 0, want a retry: nothing else retries the refusal if the route event is lost")
 	}
-	got := &gatewayv1alpha2.TLSRoute{}
+	got := &gatewayv1.TLSRoute{}
 	if err := c.Get(context.TODO(), types.NamespacedName{Name: "other", Namespace: "tenant-root"}, got); err != nil {
 		t.Fatalf("get other route: %v", err)
 	}

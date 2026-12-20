@@ -5,6 +5,7 @@ package option
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -15,6 +16,7 @@ import (
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	clienttesting "k8s.io/client-go/testing"
 
+	"github.com/cozystack/cozystack/internal/gpu"
 	corev1alpha1 "github.com/cozystack/cozystack/pkg/apis/core/v1alpha1"
 )
 
@@ -23,6 +25,8 @@ import (
 // resources.
 func listKinds() map[schema.GroupVersionResource]string {
 	return map[schema.GroupVersionResource]string{
+		gvrGPUClasses:   "GPUClassList",
+		gvrNamespaces:   "NamespaceList",
 		gvrBackupClass:  "BackupClassList",
 		gvrPlans:        "PlanList",
 		gvrBackups:      "BackupList",
@@ -269,7 +273,7 @@ func itemByValue(items []corev1alpha1.OptionItem, value string) (corev1alpha1.Op
 }
 
 func TestGPUProviderIntersectsWhitelistWithNodeAllocatable(t *testing.T) {
-	kv := newObj(gvrKubevirts.GroupVersion().WithKind("KubeVirt"), kubevirtNamespace, "kubevirt", map[string]any{
+	kv := newObj(gvrKubevirts.GroupVersion().WithKind("KubeVirt"), gpu.KubeVirtNamespace, gpu.KubeVirtName, map[string]any{
 		"configuration": map[string]any{
 			"permittedHostDevices": map[string]any{
 				"pciHostDevices": []any{
@@ -297,6 +301,29 @@ func TestGPUProviderIntersectsWhitelistWithNodeAllocatable(t *testing.T) {
 	}
 	if it, _ := itemByValue(items, "nvidia.com/A100"); it.Description != "not currently available on any node" {
 		t.Errorf("A100 description = %q, want not-available", it.Description)
+	}
+}
+
+// The option list is the table's names that nodes allocate, so a CR without
+// a table has no names to offer. That is not an error.
+func TestGPUProviderOffersNothingWithoutATable(t *testing.T) {
+	kv := newObj(gvrKubevirts.GroupVersion().WithKind("KubeVirt"), gpu.KubeVirtNamespace, gpu.KubeVirtName, map[string]any{"configuration": map[string]any{}})
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds(), kv)
+	items, err := DefaultProviders(dyn)["gpu"](context.Background(), "")
+	if err != nil || len(items) != 0 {
+		t.Fatalf("gpu provider = %v, %v, want no options and no error", values(items), err)
+	}
+}
+
+// A table that is not an object cannot be read, and an empty list would read
+// as a cluster that permits no GPU.
+func TestGPUProviderRefusesATableThatIsNotAnObject(t *testing.T) {
+	kv := newObj(gvrKubevirts.GroupVersion().WithKind("KubeVirt"), gpu.KubeVirtNamespace, gpu.KubeVirtName, map[string]any{
+		"configuration": map[string]any{"permittedHostDevices": "all"},
+	})
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds(), kv)
+	if items, err := DefaultProviders(dyn)["gpu"](context.Background(), ""); err == nil || !strings.Contains(err.Error(), "permittedHostDevices") {
+		t.Fatalf("gpu provider = %v, %v, want an error that names permittedHostDevices", values(items), err)
 	}
 }
 
@@ -341,6 +368,41 @@ func TestImageProviderSkipsGoldensWhoseImportFailed(t *testing.T) {
 	// debian has a PVC and no DataVolume, which is not a failed import.
 	if got := values(items); len(got) != 3 || got[0] != "alpine" || got[1] != "debian" || got[2] != "fedora" {
 		t.Fatalf("image: got %v, want [alpine debian fedora] (Failed golden dropped)", got)
+	}
+}
+
+func TestImageProviderSkipsGoldensWhoseImporterKeepsFailing(t *testing.T) {
+	pvcGVK := gvrPVCs.GroupVersion().WithKind("PersistentVolumeClaim")
+	dvGVK := gvrDataVolumes.GroupVersion().WithKind("DataVolume")
+	dv := func(name, phase string, restarts int64, running string) *unstructured.Unstructured {
+		o := newObj(dvGVK, publicImagesNamespace, name, nil)
+		_ = unstructured.SetNestedField(o.Object, phase, "status", "phase")
+		_ = unstructured.SetNestedField(o.Object, restarts, "status", "restartCount")
+		if running != "" {
+			_ = unstructured.SetNestedSlice(o.Object, []any{
+				map[string]any{"type": "Bound", "status": "True"},
+				map[string]any{"type": "Running", "status": running},
+			}, "status", "conditions")
+		}
+		return o
+	}
+	golden := func(name string) *unstructured.Unstructured {
+		return newObj(pvcGVK, publicImagesNamespace, "vm-default-images-"+name, nil)
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), listKinds(),
+		golden("stuck"), golden("recovered"), golden("flaky"), golden("done"), golden("norunning"),
+		dv("vm-default-images-stuck", "ImportInProgress", 3, "False"),
+		dv("vm-default-images-recovered", "ImportInProgress", 5, "True"),
+		dv("vm-default-images-flaky", "ImportInProgress", 2, "False"),
+		dv("vm-default-images-done", "Succeeded", 4, "False"),
+		dv("vm-default-images-norunning", "ImportInProgress", 3, ""),
+	)
+	items, err := DefaultProviders(dyn)["image"](context.Background(), "")
+	if err != nil {
+		t.Fatalf("image provider: %v", err)
+	}
+	if got := values(items); len(got) != 4 || got[0] != "done" || got[1] != "flaky" || got[2] != "norunning" || got[3] != "recovered" {
+		t.Fatalf("image: got %v, want [done flaky norunning recovered] (stuck golden dropped)", got)
 	}
 }
 

@@ -170,7 +170,7 @@
 {{-       $_ := set $output.limits $k $v }}
 {{-     end }}
 {{-   end }}
-{{-   $output | toYaml }}
+{{-   include "cozy-lib.yaml.toYaml" (list $output "resources") }}
 {{- end  }}
 
 {{- /*
@@ -251,7 +251,7 @@
 
 {{- define "cozy-lib.resources.flatten" -}}
 {{-   $out := dict -}}
-{{-   $res := include "cozy-lib.resources.requestsAndLimits" . | fromYaml -}}
+{{-   $res := include "cozy-lib.yaml.fromYaml" (list (include "cozy-lib.resources.requestsAndLimits" .) "resources") | fromJson -}}
 {{-   range $section, $values := $res }}
 {{-     range $k, $v := $values }}
 {{-       with include "cozy-lib.resources.flattenResource" (list $section $k) }}
@@ -259,7 +259,7 @@
 {{-       end }}
 {{-     end }}
 {{-   end }}
-{{-   $out | toYaml }}
+{{-   include "cozy-lib.yaml.toYaml" (list $out "resources") }}
 {{- end }}
 
 {{/*
@@ -285,6 +285,12 @@
 {{-   $type := index . 1 }}
 {{-   $out := "" }}
 {{-   if and (eq $section "limits") (eq $type "storage") }}
+{{-     $out = "" }}
+{{- /*
+      A ResourceQuota accepts hugepages only as requests.hugepages-<size>,
+      limits.hugepages-<size> is rejected and the whole quota with it.
+*/}}
+{{-   else if and (eq $section "limits") (hasPrefix "hugepages-" $type) }}
 {{-     $out = "" }}
 {{-   else if and (eq $section "limits") (has $type $rawQuotaKeys) }}
 {{-     $out = $type }}

@@ -34,11 +34,13 @@ PUBLISH_FLOATING  ?= 0
 # never race on the cache manifest (the 409 collisions PR #2711 fixed for tags).
 WRITE_CACHE ?= 0
 
-# Environment and command line both override these, and an empty value from the
-# environment counts as unset. LOAD=1 loads into the local docker store, so PUSH
-# follows it to 0 unless PUSH is set too.
-LOAD := $(or $(strip $(LOAD)),0)
-PUSH := $(or $(strip $(PUSH)),$(if $(filter 1,$(LOAD)),0,1))
+# Environment and command line both override these, and an empty value from
+# either counts as unset. A variable set on the make command line skips a plain
+# assignment, so without `override` an empty PUSH= or LOAD= would reach buildx
+# as an empty flag. LOAD=1 loads into the local docker store, so PUSH follows it
+# to 0 unless PUSH is set too.
+override LOAD := $(or $(strip $(LOAD)),0)
+override PUSH := $(or $(strip $(PUSH)),$(if $(filter 1,$(LOAD)),0,1))
 
 # OCI_EXPORT_DIR: when set, build every image to a per-image OCI archive
 # (<dir>/<name>.oci.tar) instead of pushing or loading it. Fork PRs use this:
@@ -49,11 +51,12 @@ PUSH := $(or $(strip $(PUSH)),$(if $(filter 1,$(LOAD)),0,1))
 # regardless of output type, so the values.yaml/.tag refs baked during this
 # build match exactly what the privileged run pushes. Setting it forces
 # PUSH/LOAD off so buildx emits only the archive — a `--push` alongside the OCI
-# --output would attempt an anonymous push and die with `denied` (#3257).
+# --output would attempt an anonymous push and die with `denied` (#3257). The
+# `override` keeps that true for a PUSH=1 or LOAD=1 on the make command line.
 OCI_EXPORT_DIR ?=
 ifneq ($(strip $(OCI_EXPORT_DIR)),)
-    PUSH := 0
-    LOAD := 0
+    override PUSH := 0
+    override LOAD := 0
 endif
 
 BUILDER ?=
@@ -66,21 +69,29 @@ PLATFORM ?= $(if $(filter 1,$(LOAD)),,$(DEFAULT_PLATFORMS))
 BUILDX_EXTRA_ARGS ?=
 COZYSTACK_VERSION = $(patsubst v%,%,$(shell git describe --tags --match 'v*'))
 
-# SBOM=1 attaches an SPDX SBOM to every image as a BuildKit attestation. The
-# pushed ref then names an index of the image and its attestation manifest, not
-# the image itself, which hack/stitch-multiarch.sh and hack/verify-multiarch.sh
-# both handle. Attestations need the docker-container buildx driver. The scanner
-# is pinned by digest like every other build input, where --sbom=true would pull
+# SBOM=1 attaches an SPDX SBOM and a SLSA provenance statement to every image
+# as BuildKit attestations, in one attestation manifest per platform. The
+# pushed ref then names an index of the image and that manifest, not the image
+# itself, which hack/stitch-multiarch.sh and hack/verify-multiarch.sh both
+# handle. Attestations need the docker-container buildx driver. The scanner is
+# pinned by digest like every other build input, where --sbom=true would pull
 # a floating tag. Renovate bumps the version and the digest together, through
 # the manager in .github/renovate.json that reads the SBOM_SCANNER line below.
+#
+# The provenance is mode=min: build times, the build platform, the frontend
+# and BuildKit version, nothing of the build arguments or secrets, so it can
+# ride every release image. Without SBOM=1 provenance stays off: the default
+# docker driver cannot attach it, and it would turn every PR image into an
+# index for nothing that reads it.
 SBOM ?= 0
 SBOM_SCANNER ?= docker.io/docker/buildkit-syft-scanner:1.12.0@sha256:ae4f3b554449e7e25548e7d8ccc029d17357348e30c6e3df01b92bc93654d6a9
-# A variable, because the commas would split the arguments of $(if) below.
+# Variables, because the commas would split the arguments of $(if) below.
 SBOM_ATTEST := --attest type=sbom,generator=$(SBOM_SCANNER)
+PROVENANCE_ATTEST := --attest type=provenance,mode=min
 
-BUILDX_ARGS := --provenance=false --push=$(PUSH) --load=$(LOAD) \
+BUILDX_ARGS := --push=$(PUSH) --load=$(LOAD) \
   --label org.opencontainers.image.source=https://github.com/cozystack/cozystack \
-  $(if $(filter 1,$(SBOM)),$(SBOM_ATTEST)) \
+  $(if $(filter 1,$(SBOM)),$(SBOM_ATTEST) $(PROVENANCE_ATTEST),--provenance=false) \
   $(if $(strip $(BUILDER)),--builder=$(BUILDER)) \
   $(if $(strip $(PLATFORM)),--platform=$(PLATFORM)) \
   $(BUILDX_EXTRA_ARGS)
@@ -140,12 +151,17 @@ endef
 #     so ALL stages are cached -- including the multistage `builder` layers that
 #     `--cache-to type=inline` could never export. oci-mediatypes + image-manifest
 #     keep the cache manifest portable across registries (OCIR/ghcr/ECR).
+#     ignore-error: OCIR refuses a blob upload now and then, and a lost cache
+#     write should cost the next build time, not fail this one.
 # CACHE_TAG lets a build for another platform keep a cache of its own
 # (buildcache-arm64) instead of overwriting the amd64 one with every write.
+# CACHE_FROM_TAGS lists every cache a build imports; a release line imports its
+# own as well as main's, since main's Dockerfiles drift away from the line's.
 # $(comma) (defined above) escapes the literal commas in the --cache-to value so
 # make does not mis-parse them as $(if ...) argument separators.
 CACHE_TAG ?= buildcache
-cache-args = --cache-from type=registry,ref=$(CACHE_REGISTRY)/$(1):$(CACHE_TAG)$(if $(filter 1,$(WRITE_CACHE)), --cache-to type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(CACHE_TAG)$(comma)mode=max$(comma)oci-mediatypes=true$(comma)image-manifest=true)
+CACHE_FROM_TAGS ?= $(CACHE_TAG)
+cache-args = $(foreach t,$(CACHE_FROM_TAGS),--cache-from type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(t))$(if $(filter 1,$(WRITE_CACHE)), --cache-to type=registry$(comma)ref=$(CACHE_REGISTRY)/$(1):$(CACHE_TAG)$(comma)mode=max$(comma)oci-mediatypes=true$(comma)image-manifest=true$(comma)ignore-error=true)
 
 ifeq ($(COZYSTACK_VERSION),)
     $(shell git remote add upstream https://github.com/cozystack/cozystack.git || true)

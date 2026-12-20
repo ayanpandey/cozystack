@@ -47,6 +47,8 @@
       "description": "Virtual Machine instance type. Ignored when `resources` sizes the VM, which needs whole-number cpu and sockets plus memory; the whole type is dropped then, so any dedicated CPU placement, hugepages, NUMA or realtime settings it carries go with it. While this field is set, a `resources` block that sizes only part of the VM is rejected outright instead of ignored, so complete it or clear it.",
       "type": "string",
       "default": "u1.medium",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
       "x-cozystack-options": {
         "source": "instancetype"
       }
@@ -55,6 +57,8 @@
       "description": "Virtual Machine preferences profile.",
       "type": "string",
       "default": "ubuntu",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
       "x-cozystack-options": {
         "source": "instanceprofile"
       }
@@ -76,11 +80,15 @@
           },
           "bus": {
             "description": "Disk bus type (e.g. \"sata\").",
-            "type": "string"
+            "type": "string",
+            "maxLength": 16,
+            "pattern": "^[a-z0-9]*$"
           },
           "name": {
             "description": "Disk name.",
             "type": "string",
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
             "x-cozystack-options": {
               "source": "vmdisk"
             }
@@ -89,7 +97,7 @@
       }
     },
     "networks": {
-      "description": "Networks to attach the VM to.",
+      "description": "Networks to attach the VM to. On the cozyplane networking variant the single entry names the VirtualPrivateCloud the VM joins (at most one; the VM keeps its one pod interface), and the network cannot change after the VM is created: to move a VM, delete it and create it again, keeping its disks.",
       "type": "array",
       "default": [],
       "items": {
@@ -98,6 +106,8 @@
           "name": {
             "description": "Network attachment name.",
             "type": "string",
+            "maxLength": 253,
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
             "x-cozystack-options": {
               "source": "network"
             }
@@ -115,6 +125,8 @@
           "name": {
             "description": "Network attachment name.",
             "type": "string",
+            "maxLength": 253,
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$",
             "x-cozystack-options": {
               "source": "network"
             }
@@ -122,19 +134,36 @@
         }
       }
     },
+    "routeTable": {
+      "description": "Name of a cozyplane RouteTable in the VM's namespace that routes the VM's traffic. Empty uses the VPC's default table. Requires the cozyplane networking variant and a VPC in `networks`.",
+      "type": "string",
+      "default": "",
+      "maxLength": 253,
+      "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$"
+    },
     "gpus": {
       "description": "List of GPUs to attach (NVIDIA driver requires at least 4 GiB RAM).",
       "type": "array",
       "default": [],
       "items": {
         "type": "object",
-        "required": [
-          "name"
-        ],
         "properties": {
-          "name": {
-            "description": "The name of the GPU resource to attach.",
+          "className": {
+            "description": "GPUClass to take GPUs of.",
             "type": "string",
+            "x-cozystack-options": {
+              "source": "gpuclass"
+            }
+          },
+          "count": {
+            "description": "For class entries, a whole number of at least 1; omit count to use 1. All class entries of one VM together may not exceed 1024 GPUs. A raw-name entry is one GPU and ignores count; the API refuses count on it when the gpus list is written.",
+            "type": "integer"
+          },
+          "name": {
+            "description": "Resource name of the GPU to request directly.",
+            "type": "string",
+            "maxLength": 317,
+            "pattern": "^((([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?)?$",
             "x-cozystack-options": {
               "source": "gpu"
             }
@@ -145,7 +174,9 @@
     "cpuModel": {
       "description": "Model specifies the CPU model inside the VMI. List of available models https://github.com/libvirt/libvirt/tree/master/src/cpu_map",
       "type": "string",
-      "default": ""
+      "default": "",
+      "maxLength": 128,
+      "pattern": "^([A-Za-z0-9][-A-Za-z0-9_.+]*)?$"
     },
     "firmware": {
       "description": "Firmware and boot configuration (UEFI/BIOS selection, Secure Boot, persistent EFI NVRAM).",
@@ -234,6 +265,12 @@
       "description": "Seed string to generate SMBIOS UUID for the VM.",
       "type": "string",
       "default": ""
+    },
+    "schedulingClass": {
+      "description": "Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant.",
+      "type": "string",
+      "default": "",
+      "maxLength": 63
     }
   }
 }

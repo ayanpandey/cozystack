@@ -1,0 +1,14 @@
+cozyplane-apiserver:
+  # The cozyplane release's image by tag and digest, for mirroring and
+  # promotion; the vendored chart pins a digest only.
+  image: ghcr.io/lllamnyp/cozyplane:v0.1.6@sha256:45df9d4fd5a9988f90c4227f7d2e3a957d475e3e09c59287602d581faf10a292
+  # The aggregated apiserver backs every tenant's SDN API.
+  replicas: 2
+  etcd:
+    operator:
+      # local, not the chart's replicated default: a 3-member etcd already
+      # replicates at the application level, and the local class exists
+      # before any replication pool is configured. The EtcdCluster's
+      # storageClassName is immutable after creation, so this has to be
+      # right on the first install.
+      storageClass: local

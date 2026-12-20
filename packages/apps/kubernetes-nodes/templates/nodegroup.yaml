@@ -1,17 +1,16 @@
 {{- /*
   Worker node pool for a managed Kubernetes cluster.
 
-  This chart is the second half of the Kubernetes-app split (cozystack/community#8):
-  the control plane (Cluster / KamajiControlPlane / KubevirtCluster / PKI) lives in
-  the `kubernetes` chart, and each worker pool is a separate `kubernetes-nodes`
-  release. The pool objects (KubevirtMachineTemplate, MachineDeployment,
-  MachineHealthCheck, worker WorkloadMonitor) and the talos-reconcile Job that
-  produces the pool's TalosConfigTemplate are rendered here, wired to the parent
-  cluster `kubernetes-<cluster>` by name convention (see _helpers.tpl). Every
-  reference the monolithic chart made through $.Release.Name is reconstructed here
-  as the parent clusterName so the objects are byte-identical to what the parent
-  rendered for the same group — the KubevirtMachineTemplate is content-hash-named,
-  so any drift would roll every live worker VM.
+  The control plane (Cluster / KamajiControlPlane / KubevirtCluster / PKI) lives
+  in the `kubernetes` chart, and each worker pool is a separate
+  `kubernetes-nodes` release. The pool objects (machine template,
+  MachineDeployment, MachineHealthCheck, worker WorkloadMonitor) and the
+  talos-reconcile Job that produces the pool's TalosConfigTemplate are rendered
+  here, wired to the parent cluster `kubernetes-<cluster>` by name convention
+  (see _helpers.tpl). Every reference to the cluster is built from that
+  clusterName. Pools adopted by migration 56 keep running on objects of exactly
+  these names and this content: the machine template is content-hash-named, so
+  any drift in its text would roll every live worker VM.
 
   Talos -> Kubernetes support matrix, against the pool default. The pool can also
   reach a different Talos release through osImage.builtin.version /
@@ -29,6 +28,19 @@
 {{- include "kubernetes-nodes.assertParentVersion" . }}
 {{- include "kubernetes-nodes.assertSubstrateMatches" . }}
 {{- $kubevirtmachinetemplateNames := list }}
+{{- range $i, $role := .Values.roles | default list }}
+{{-   if not (and (le (len (toString $role)) 63) (regexMatch "^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$" (toString $role))) }}
+{{-     fail (printf "roles[%d] is %q: a role becomes the label node-role.kubernetes.io/<role>, so it must be at most 63 letters, digits, '-', '_' or '.', starting and ending with a letter or digit" $i (toString $role)) }}
+{{-   end }}
+{{- end }}
+{{- range $i, $gpu := .Values.gpus | default list }}
+{{- /* A class entry names no resource; its class is resolved at admission.
+       An empty name is the order form's unset dropdown. */}}
+{{-   if and (kindIs "map" $gpu) (eq (toString (dig "name" "" $gpu)) "") }}{{ continue }}{{ end }}
+{{-   if not (regexMatch "^(([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$" (toString (dig "name" "" $gpu))) }}
+{{-     fail (printf "gpus[%d].name is %q: it must be a resource name such as nvidia.com/AD102GL_L40S" $i (toString (dig "name" "" $gpu))) }}
+{{-   end }}
+{{- end }}
 {{- /* Substrate selects which infrastructure provider renders this pool's
        machine template. Everything downstream of the template — autoscaler
        capacity annotations, kubelet reservations, MachineDeployment,
@@ -39,7 +51,50 @@
 {{- if not (has $substrate (list "kubevirt" "proxmox")) }}
 {{-   fail (printf "substrate %q is not supported; use \"kubevirt\" or \"proxmox\"" $substrate) }}
 {{- end }}
+{{- /* CAPI starts a new pool at its min-size annotation without comparing it
+       with the max, so a pool with class entries and minReplicas above
+       maxReplicas would run more GPUs than count times maxReplicas. */}}
+{{- $hasClassEntries := false }}
+{{- range (.Values.gpus | default list) }}
+{{-   if and (kindIs "map" .) .className }}{{ $hasClassEntries = true }}{{ end }}
+{{- end }}
+{{- if and $hasClassEntries (gt (int64 .Values.minReplicas) (int64 .Values.maxReplicas)) }}
+{{-   fail (printf "minReplicas (%v) must not exceed maxReplicas (%v) on a pool with GPU class entries" .Values.minReplicas .Values.maxReplicas) }}
+{{- end }}
 {{- $isProxmox := eq $substrate "proxmox" }}
+{{- $vpc := "" }}
+{{- with dig "name" "" (.Values.network | default dict) }}
+{{-   $vpc = printf "virtualprivatecloud-%s" . }}
+{{- end }}
+{{- if $vpc }}
+{{-   if not (.Capabilities.APIVersions.Has "sdn.cozystack.io/v1alpha1/VPC") }}
+{{-     fail "network.name names a cozyplane VPC, but the cluster does not serve sdn.cozystack.io: the cozyplane networking variant is required" }}
+{{-   end }}
+{{-   if $isProxmox }}
+{{-     fail "network.name applies to kubevirt workers, which are pods; substrate proxmox workers are not" }}
+{{-   end }}
+{{- end }}
+{{- $routeTable := .Values.routeTable | default "" }}
+{{- if $routeTable }}
+{{-   if not (.Capabilities.APIVersions.Has "sdn.cozystack.io/v1alpha1/VPC") }}
+{{-     fail (printf "routeTable %q names a cozyplane RouteTable, but the cluster does not serve sdn.cozystack.io: route tables need the cozyplane networking variant" $routeTable) }}
+{{-   end }}
+{{-   if $isProxmox }}
+{{-     fail (printf "routeTable %q applies to kubevirt workers, which are pods; substrate proxmox workers are not" $routeTable) }}
+{{-   end }}
+{{-   if not $vpc }}
+{{-     fail (printf "routeTable %q needs the pool to join a VPC: name the VirtualPrivateCloud in network.name" $routeTable) }}
+{{-   end }}
+{{- end }}
+{{- /* A worker inside a VPC reaches only what is attached to that VPC, so its
+       control plane has to be in the same one. Compared against the live
+       apiserver Service; inert where there is no cluster to read. */}}
+{{- with lookup "v1" "Service" $.Release.Namespace $clusterName }}
+{{-   $parentVPC := dig "metadata" "annotations" "sdn.cozystack.io/vpc" "" . }}
+{{-   if ne $parentVPC $vpc }}
+{{-     fail (printf "network.name must match the parent Kubernetes cluster's network: the control plane of %s is in VPC %q, this pool asks for %q" $clusterName $parentVPC $vpc) }}
+{{-   end }}
+{{- end }}
 {{- if $isProxmox }}
 {{- /* Proxmox has no equivalent of a VirtualMachineClusterInstancetype, so the
          instancetype lookup that normally supplies effective CPU and memory has
@@ -53,6 +108,17 @@
 {{-   end }}
 {{-   if not $.Values.proxmox.templateTags }}
 {{-     fail "substrate proxmox requires proxmox.templateTags: capmox clones a VM template and has no image URL to fall back on" }}
+{{-   end }}
+{{- /* The template is the boot disk, and talos.version reaches only the
+         installer in the machineconfig, so a pool whose tags still name the
+         previous release rolls its workers onto the old kernel while they
+         claim the new one. hack/proxmox-talos-template.sh tags every template
+         talos-<version>, which is the one link the chart can check; a tag set
+         that names no version is the operator's call and passes. */}}
+{{-   range $.Values.proxmox.templateTags }}
+{{-     if and (regexMatch "^talos-v[0-9]+\\.[0-9]+\\.[0-9]+" .) (ne . (printf "talos-%s" $.Values.talos.version)) }}
+{{-       fail (printf "proxmox.templateTags selects a template tagged %q, but talos.version is %q: the workers would boot the template's Talos and not the one their machineconfig names. Build a template for %s with hack/proxmox-talos-template.sh and list its tags, or set talos.version to the release the template carries." . $.Values.talos.version $.Values.talos.version) }}
+{{-     end }}
 {{-   end }}
 {{-   if not $.Values.proxmox.network.bridge }}
 {{-     fail "substrate proxmox requires proxmox.network.bridge" }}
@@ -270,7 +336,7 @@ spec:
       {{- $httpURL := printf "%s/image/%s/%s/openstack-amd64.raw.xz" ($reqFactoryURL | trimSuffix "/") $reqSchematicID $reqVersion }}
       {{- $goldenName := printf "talos-worker-%s-%s" $reqSchematicID $reqVersion }}
       {{- /* A builtin pool whose golden is absent, failed to import, or on a
-             StorageClass the worker disk cannot CSI-clone from fails loudly here
+             StorageClass other than the worker disk's fails loudly here
              rather than degrading silently. And because a CDI clone target must be
              at least as large as its source, a worker diskSize below the golden's
              storage would fail the clone at runtime — reject it at render when the
@@ -303,7 +369,7 @@ spec:
              and no CR edit is needed to trigger the abort, only the next periodic
              reconcile. The comment below rejects exactly that blast radius for a
              mid-import golden; applying the same reasoning to a golden that is
-             absent or Failed is what it costs to be consistent.
+             absent or failing to import is what it costs to be consistent.
 
              So the loud failure stays where it is the only signal — a pool still
              waiting for its first disk — and a pool that is past that point is
@@ -335,7 +401,7 @@ spec:
              from it too, and the two disagreeing is how a pool at storageClass ""
              passed the comparison on the class its existing disks are bound to and
              then bound its next disk on whatever the cluster default had become by
-             then -- taking the host-assisted copy the guard exists to refuse, with
+             then -- taking the cross-class clone the guard exists to refuse, with
              the guard reporting no drift.
 
              A pool that declares no class took the default in force when ITS disks
@@ -346,7 +412,7 @@ spec:
              fails the whole release of a pool whose disks are all on the right class
              and which changed nothing. Only a pool with no disk yet resolves to
              today's default, which is the class its first clone will actually get. */}}
-      {{-   $cloneWorkerSC = .group.storageClass | default $.Values.storageClass | toString }}
+      {{-   $cloneWorkerSC = .group.storageClass | toString }}
       {{-   if and (not $cloneWorkerSC) $poolDiskName }}
       {{-     $poolPVC := lookup "v1" "PersistentVolumeClaim" $.Release.Namespace $poolDiskName }}
       {{-     if $poolPVC }}
@@ -368,35 +434,51 @@ spec:
       {{-       fail (printf "nodeGroup %q: osImage.builtin requested golden image %q not found in cozy-public, neither as a DataVolume nor as a PVC — enable the cozystack.kubernetes-worker-image catalog via bundles.enabledPackages with a matching (schematicID, version) entry, or switch this pool to osImage.factory." .groupName $goldenName) }}
       {{-     end }}
       {{-   else }}
-      {{- /* Fail only on the golden's terminal failure phase, not on "not yet
+      {{- /* Fail only on a golden whose import is failing, not on "not yet
              Succeeded". A golden mid-import is transient: CDI holds the worker
              DataVolume until the source is populated, which is the correct
              behaviour and recovers unattended. Hard-failing the render there would
              abort the ENTIRE KubernetesNodes HelmRelease — every resource, not just
              this disk — for every pool pinned to that golden, blocking unrelated
-             scale operations for the length of an import. Only Failed, which
-             never recovers without operator action, justifies that blast radius.
+             scale operations for the length of an import. Failed never recovers
+             without operator action, but CDI reaches it only on a fatal error such
+             as a checksum mismatch: an unreachable URL restarts the importer with
+             back-off while the phase stays in progress. So an importer that
+             restarted at least three times and is not running now is refused too;
+             that refusal lifts on its own once an attempt succeeds.
              Falling back to the HTTP import is deliberately not an option either: it
              would make disk-system's source depend on cluster state, so the source —
              and with it the content-hashed KubevirtMachineTemplate name — would flip
              once the golden went Ready and roll every worker in the pool. */}}
       {{-     $goldenPhase := dig "status" "phase" "" $goldenDV | toString }}
+      {{-     $goldenRestarts := dig "status" "restartCount" 0 $goldenDV | int }}
+      {{-     $goldenRunning := "" }}
+      {{-     range (dig "status" "conditions" (list) $goldenDV) }}
+      {{-       if eq (dig "type" "" . | toString) "Running" }}{{- $goldenRunning = dig "status" "" . | toString }}{{- end }}
+      {{-     end }}
       {{-     if and (eq $goldenPhase "Failed") (not $poolCloned) }}
       {{-       fail (printf "nodeGroup %q: golden DataVolume %q in cozy-public failed to import (phase Failed) — cloning it would block this pool's workers indefinitely. Check the importer pod in cozy-public, then delete the DataVolume to retry the import." .groupName $goldenName) }}
+      {{-     else if and (ne $goldenPhase "Succeeded") (ge $goldenRestarts 3) (eq $goldenRunning "False") (not $poolCloned) }}
+      {{-       fail (printf "nodeGroup %q: golden DataVolume %q in cozy-public keeps failing to import (%d importer restarts) — cloning it would block this pool's workers while it does. The refusal lifts by itself while a new import attempt is running, and for good once one succeeds. The importer is retried with a growing back-off, and a recreated importer pod counts as not running until its container starts, so after the source is fixed the refusal lasts at least until the current back-off delay ends and the next importer starts. Check the importer pod logs in cozy-public." .groupName $goldenName $goldenRestarts) }}
       {{-     end }}
-      {{- /* CDI takes the storage-layer CSI-clone path only when source and target
-             share a StorageClass; across classes it silently falls back to a
+      {{- /* Keep a pool on its golden's StorageClass. CDI falls back to a
              host-assisted copy over the pod network — exactly the per-worker
-             network transfer osImage.builtin exists to avoid (#3231). Reject the
-             case we can prove. An empty class on either side means "the cluster
-             default", which is resolvable against a live cluster and is resolved
-             here: leaving it unresolved is what let the one corner that CANNOT be
-             a clone — a pool at storageClass "" whose golden is on an explicit
-             class — pass unchecked. With no cluster to read (helm template) both
-             stay empty and the comparison is skipped, as before. This rules out
-             the guaranteed-host-assisted case, not every one: a matching
-             StorageClass still leaves the strategy to the CDI StorageProfile,
-             which the worker DataVolume inherits. */}}
+             network transfer osImage.builtin exists to avoid (#3231) — when the
+             two claims have different CSI drivers or volume modes
+             (validateAdvancedClonePVC in CDI's pkg/controller/clone/planner.go).
+             Two classes of one driver do not fall back: CDI asks that driver for
+             a snapshot or CSI clone into the other class, and whether that works
+             depends on the driver and on both classes' parameters. Sharing a
+             class rules out both a driver mismatch and a cross-class clone. An
+             empty class on either side means the class CDI binds on, which is
+             resolvable against a live cluster and is resolved here: leaving it
+             unresolved is what let a pool at storageClass "" whose golden is on
+             an explicit class pass unchecked. With no cluster to read (helm template) both stay empty
+             and the comparison is skipped, as before. A matching StorageClass
+             does not rule out every host-assisted copy: the strategy still comes
+             from the CDI StorageProfile the worker DataVolume inherits, and CDI
+             also falls back on differing volume modes, when no VolumeSnapshotClass
+             fits, or when a larger target cannot be expanded. */}}
       {{-     $workerSC := $cloneWorkerSC }}
       {{-     $goldenSC := dig "spec" "storage" "storageClassName" "" $goldenDV | toString }}
       {{- /* A golden that declares no class is not on "the cluster default" as it
@@ -428,9 +510,9 @@ spec:
              made, and reports it as the empty string. */}}
       {{-       $defaultNote := "" }}
       {{-       if $resolvedFromDefault }}
-      {{-         $defaultNote = printf " An empty storageClass was resolved to the cluster default StorageClass %q." $defaultSC }}
+      {{-         $defaultNote = printf " An empty storageClass was resolved to %q, the class CDI binds a disk that names none on." $defaultSC }}
       {{-       end }}
-      {{-       fail (printf "nodeGroup %q: storageClass %q differs from golden image %q storageClass %q — CDI cannot CSI-clone across StorageClasses and would fall back to a host-assisted copy over the pod network.%s Neither side can be moved in place: this golden's class is fixed for its lifetime, because a DataVolume spec cannot be patched, and the pool's storageClass is immutable on an existing pool. So add a NEW kubernetes-worker-image catalog entry with a different (schematicID, version) on storageClass %q (kubernetesWorkerImage.images in the cozystack-platform Package values) and point this pool's osImage.builtin at it; or, once no pool clones this golden, delete it and let the catalog recreate it on that class. Switching this pool to osImage.factory also resolves it." .groupName $workerSC $goldenName $goldenSC $defaultNote $workerSC) }}
+      {{-       fail (printf "nodeGroup %q: storageClass %q differs from golden image %q storageClass %q — across StorageClasses CDI either falls back to a host-assisted copy over the pod network (different CSI drivers or volume modes) or leaves a clone into the other class to the CSI driver.%s Neither side can be moved in place: this golden's class is fixed for its lifetime, because a DataVolume spec cannot be patched, and the pool's storageClass is immutable on an existing pool. So add a NEW kubernetes-worker-image catalog entry with a different (schematicID, version) on storageClass %q (kubernetesWorkerImage.images in the cozystack-platform Package values) and point this pool's osImage.builtin at it; or, once no pool clones this golden, delete it and let the catalog recreate it on that class. Switching this pool to osImage.factory also resolves it." .groupName $workerSC $goldenName $goldenSC $defaultNote $workerSC) }}
       {{-     end }}
       {{-     $goldenStorage := dig "spec" "storage" "resources" "requests" "storage" "" $goldenDV }}
       {{- /* Same authority argument as the class one line up: a golden whose spec
@@ -458,6 +540,17 @@ spec:
       {{- end }}
       - metadata:
           name: disk-system
+          {{- /* The worker WorkloadMonitor selects PVCs by these labels. CAPK
+                 stamps cluster-name and role on the VM and its VMI template
+                 only, copying dataVolumeTemplates verbatim, and CDI copies a
+                 DataVolume's labels onto the PVC it creates -- so without them
+                 here the disk is never tracked as a Workload. cluster-name must
+                 NOT be added: the Kubernetes backup strategy selects DataVolumes
+                 and PVCs by it, and would then back up and restore-in-place
+                 every worker root disk as cluster data. */}}
+          labels:
+            cluster.x-k8s.io/deployment-name: {{ .clusterName }}-{{ .groupName }}
+            cluster.x-k8s.io/role: worker
           {{- /* usePopulator=false stays ONLY on the HTTP/import path: it preserves
                  the legacy import behaviour and keeps an image-omitted DV — hence the
                  KMT hash — byte-identical to the pre-feature render, so those workers
@@ -527,32 +620,41 @@ spec:
               Worker VMs live-migrate, so their disks need ReadWriteMany. The
               RWX access mode is supplied by the chosen StorageClass's CDI
               StorageProfile — it is not set on the DataVolume here. linstor-csi
-              rejects RWX volumes that are not on a DRBD-backed StorageClass, so
-              an empty nodeGroup storageClass falls back to the application-level
-              storageClass (a replicated/DRBD class) instead of the cluster
-              default, which may be a non-DRBD class that the CSI driver would
-              reject. Both empty still omits the field so the cluster default
-              applies.
+              rejects RWX volumes that are not on a DRBD-backed StorageClass,
+              which is why the pool's storageClass defaults to a replicated/DRBD
+              class rather than to the cluster default. An empty storageClass
+              omits the field, and CDI binds the disk on its virtualization
+              default or, without one, the Kubernetes default.
 
               A builtin pool instead renders the class the guard above resolved for
               it. Omitting the field there would let the disk bind on whatever the
-              cluster default is at bind time, and CDI takes the storage-layer path
-              only when source and target share a class -- so a default that moved
-              after the pool's earlier disks were bound turns the next clone into a
-              host-assisted copy over the pod network, the transfer the guard exists
+              cluster default is at bind time -- so a default that moved after the
+              pool's earlier disks were bound turns the next clone into a
+              cross-class one, which CDI either runs as a host-assisted copy over
+              the pod network or leaves to the CSI driver, the clone the guard exists
               to refuse, while the guard reports no drift because it compared the
-              class those earlier disks sit on. With both levels empty and no cluster
-              to resolve against the field is still omitted, so the HTTP path renders
-              exactly as before and the KubevirtMachineTemplate hash named after it
-              does not move.
+              class those earlier disks sit on. With the class empty and no cluster
+              to resolve against the field is still omitted, so the HTTP path does
+              not render one and the KubevirtMachineTemplate hash named after it
+              does not depend on the cluster default.
             */}}
-            {{- with $cloneWorkerSC | default (.group.storageClass | default $.Values.storageClass) }}
+            {{- with $cloneWorkerSC | default .group.storageClass }}
             storageClassName: {{ . | quote }}
             {{- end }}
+      {{- $gpus := include "cozy-lib.gpu.entries" (list .group.gpus .Values._cluster) | fromJson }}
       template:
         metadata:
           annotations:
             kubevirt.io/allow-pod-bridge-network-live-migration: "true"
+            {{- with dig "name" "" (.Values.network | default dict) }}
+            sdn.cozystack.io/vpc: {{ printf "virtualprivatecloud-%s" . | quote }}
+            {{- end }}
+            {{- with .Values.routeTable }}
+            sdn.cozystack.io/route-table: {{ . | quote }}
+            {{- end }}
+            {{- with $gpus.classes }}
+            cozystack.io/gpus: {{ toJson . | quote }}
+            {{- end }}
           labels:
             {{- /* The VM pod is intentionally attributed to the parent Kubernetes
                    application (kind Kubernetes, name <cluster>), not to this
@@ -566,6 +668,9 @@ spec:
             node-role.kubernetes.io/{{ . }}: ""
             {{- end }}
             cluster.x-k8s.io/deployment-name: {{ .clusterName }}-{{ .groupName }}
+            {{- if $gpus.classes }}
+            cozystack.io/gpu-reference: "true"
+            {{- end }}
         spec:
           {{- if .Values._cluster.scheduling }}
           {{- $rawConstraints := get .Values._cluster.scheduling "globalAppTopologySpreadConstraints" }}
@@ -590,11 +695,11 @@ spec:
               sockets: 1
             {{- end }}
             devices:
-              {{- if .group.gpus }}
+              {{- with $gpus.names }}
               gpus:
-              {{- range $i, $gpu := .group.gpus }}
+              {{- range $i, $name := . }}
               - name: gpu{{ add $i 1 }}
-                deviceName: {{ $gpu.name }}
+                deviceName: {{ $name }}
               {{- end }}
               {{- end }}
               disks:
@@ -1024,10 +1129,38 @@ spec:
   # action until the autoscaler notices unschedulable Pods and
   # scales back up — a real disruption window on every routine
   # platform bump.
+  #
+  # The one exception is a pool capped at zero: maxReplicas 0 pauses the
+  # pool, the update-time clamp above did not bring a running pool down to
+  # it, and the autoscaler only removes nodes it finds unneeded. So a paused
+  # pool renders `replicas: 0` explicitly. Raising maxReplicas again drops
+  # the field, CAPI keeps the live 0 and the autoscaler brings the pool
+  # back up to min-size.
+  {{- if eq (int $group.maxReplicas) 0 }}
+  replicas: 0
+  {{- end }}
+  {{- /* maxUnavailable 0 makes a rollout (instance type, image, version)
+         wait for each replacement Machine to be up before draining an old
+         one; with 1, a one-node pool lost its only node until the new one
+         joined. A pool with passed-through GPUs keeps 1: its replacement VM
+         may need the very GPU the old node holds, and would wait for it
+         forever. A Proxmox template's GPU is invisible here, hence the
+         maxUnavailable override.
+         maxSurge is one Machine whatever the pool's size. A tenant's quota
+         reserves maxReplicas workers, and the surge runs on top of whatever
+         the pool runs, so it is capacity the platform lends during a rollout;
+         a fixed surge bounds that loan to one worker per pool. It is not a
+         value because tenants write the values, and would then size the
+         platform's margin themselves. CAPI refuses maxSurge and
+         maxUnavailable both at 0, so it cannot be 0 either. */}}
+  {{- $maxUnavailable := ternary 1 0 (not (empty $group.gpus)) }}
+  {{- if not (kindIs "invalid" $.Values.maxUnavailable) }}
+  {{-   $maxUnavailable = $.Values.maxUnavailable | int }}
+  {{- end }}
   strategy:
     rollingUpdate:
-      maxSurge: {{ $group.maxReplicas }}
-      maxUnavailable: 1
+      maxSurge: 1
+      maxUnavailable: {{ $maxUnavailable }}
     type: RollingUpdate
   selector:
     matchLabels:
@@ -1040,6 +1173,17 @@ spec:
         cluster.x-k8s.io/deployment-name: {{ $clusterName }}-{{ $groupName }}
         {{- range $group.roles }}
         node-role.kubernetes.io/{{ . }}: ""
+        {{- end }}
+        {{- /* CAPI copies these from the Machine to the Node without rolling the
+               pool: node.cluster.x-k8s.io/ by default, instance-type only
+               because capi-providers-core lists it in
+               --additional-sync-machine-labels. The instancetype exists (looked
+               up above), so its name is a valid object name, and one too long
+               for a label value is left off rather than making the
+               MachineDeployment invalid. */}}
+        node.cluster.x-k8s.io/node-group: {{ $groupName | quote }}
+        {{- if and $instanceType (le (len $group.instanceType) 63) }}
+        node.kubernetes.io/instance-type: {{ $group.instanceType | quote }}
         {{- end }}
     spec:
       bootstrap:
@@ -1066,21 +1210,19 @@ spec:
   {{- /* MHC spec.maxUnhealthy is an IntOrString. CAPI admission accepts a
          bare integer (0, 1, ...) or a percentage string ("0%", "50%"), but
          rejects a quoted plain integer ("0"). Quote only when the operator
-         supplied a percentage; otherwise render the value as a bare int so
-         the admission webhook is happy with the chart-default "0". */}}
+         supplied a percentage; otherwise render the value as a bare int. */}}
   {{- $maxUnhealthy := toString $.Values.maxUnhealthy }}
-  {{- $muSource := "maxUnhealthy" }}
   {{- if hasSuffix "%" $maxUnhealthy }}
   {{-   if not (regexMatch "^[0-9]+%$" $maxUnhealthy) }}
-  {{-     fail (printf "%s must be a bare integer (e.g. 0, 1) or an integer percentage (e.g. 50%%), got %q" $muSource $maxUnhealthy) }}
+  {{-     fail (printf "maxUnhealthy must be a bare integer (e.g. 0, 1) or an integer percentage (e.g. 50%%), got %q" $maxUnhealthy) }}
   {{-   end }}
   maxUnhealthy: {{ $maxUnhealthy | quote }}
   {{- else if regexMatch "^[0-9]+$" $maxUnhealthy }}
   maxUnhealthy: {{ $maxUnhealthy | int }}
   {{- else }}
-  {{-   fail (printf "%s must be a bare integer (e.g. 0, 1) or an integer percentage (e.g. 50%%), got %q" $muSource $maxUnhealthy) }}
+  {{-   fail (printf "maxUnhealthy must be a bare integer (e.g. 0, 1) or an integer percentage (e.g. 50%%), got %q" $maxUnhealthy) }}
   {{- end }}
-  nodeStartupTimeout: {{ $.Values.nodeStartupTimeout }}
+  nodeStartupTimeout: {{ $.Values.nodeStartupTimeout | quote }}
   selector:
     matchLabels:
       cluster.x-k8s.io/cluster-name: {{ $clusterName }}
@@ -1114,8 +1256,11 @@ spec:
   {{- end }}
   kind: kubernetes
   type: worker
+  {{- /* No cluster-name here: deployment-name already names one
+         MachineDeployment in the namespace, and requiring cluster-name would
+         force it onto the worker disk, which the Kubernetes backup strategy
+         would then select (see the disk-system labels above). */}}
   selector:
-    cluster.x-k8s.io/cluster-name: {{ $clusterName }}
     cluster.x-k8s.io/deployment-name: {{ $clusterName }}-{{ $groupName }}
     cluster.x-k8s.io/role: worker
   version: {{ $.Chart.Version }}

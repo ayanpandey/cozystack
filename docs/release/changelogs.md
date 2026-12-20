@@ -60,10 +60,10 @@ git diff --name-only $PREV..$NEW -- 'packages/*/charts/*/Chart.yaml' 'packages/*
 done
 
 # B. Out-of-Chart.yaml pins (Talos, tenant K8s, vendored images)
-for path in packages/core/talos/images/talos/profiles/installer.yaml packages/core/installer/values.yaml packages/apps/kubernetes/values.yaml; do
+for path in packages/core/talos/images/talos/profiles/installer.yaml packages/core/installer/values.yaml packages/apps/kubernetes/values.yaml packages/apps/kubernetes-nodes/values.yaml; do
   git diff $PREV..$NEW -- "$path" | head -40
 done
-git diff --name-only $PREV..$NEW -- 'images/*/Dockerfile'
+git diff --name-only $PREV..$NEW -- '*Dockerfile' '*Containerfile'
 
 # C. Every cited #NNNN exists and is a merged PR (not an issue)
 grep -oE '#[0-9]+' docs/changelogs/$NEW.md | sort -u | sed 's/#//' | xargs -P 20 -I{} sh -c '

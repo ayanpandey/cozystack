@@ -31,7 +31,7 @@ seaweedfs:
   # `make image` rewrites both keys on every build.
   image:
     repository: "ghcr.io/cozystack/cozystack/seaweedfs"
-    tag: "4.45@sha256:2a063deb9992ac0c06f8c09589ae063a30ac8c87af2c6aa1f4d4420cc544535c"
+    tag: "4.48@sha256:d3b5fa8d943c637e1aed141508edeb4eca9b531e6b4b1862912abfdcb73b9457"
   master:
     # At the shipped replicationFactor of 2 the size limit and
     # extraEnvironmentVars.WEED_MASTER_VOLUME_GROWTH_COPY_2 below are one
@@ -123,6 +123,33 @@ seaweedfs:
                   app.kubernetes.io/instance: {{ .Release.Name }}
                   app.kubernetes.io/component: master
               topologyKey: kubernetes.io/hostname
+    # The preference above decides only where a master starts. A drain on a
+    # three-node cluster recreates the evicted master while both other nodes
+    # already run one, so it lands next to one of them and stays there once
+    # the drained node is back. Losing that node then takes two of the three
+    # raft members and the quorum with them. DoNotSchedule counts the drained
+    # node, cordoned and empty, as the minimum, so the replacement waits
+    # Pending until that node is uncordoned while the other two keep quorum.
+    # With four or more nodes it goes to a node that runs no master instead.
+    # Fewer nodes than masters still bring them all up, because the skew is
+    # measured between the nodes that exist. Two nodes take two and one, and
+    # a single node takes all three. nodeTaintsPolicy stays Ignore on purpose.
+    # Honor would leave the cordoned node out of the count and let the
+    # replacement pile up again. The price is that a node the masters never
+    # run on, such as a tainted control plane, counts as empty too, so with
+    # one in the cluster the masters need three nodes they can run on. The
+    # app's master.topologySpreadPolicy soft sends this as empty for such a
+    # cluster, and only the preference above is left.
+    topologySpreadConstraints: |
+      - maxSkew: 1
+        topologyKey: kubernetes.io/hostname
+        whenUnsatisfiable: DoNotSchedule
+        nodeTaintsPolicy: Ignore
+        labelSelector:
+          matchLabels:
+            app.kubernetes.io/name: {{ template "seaweedfs.name" . }}
+            app.kubernetes.io/instance: {{ .Release.Name }}
+            app.kubernetes.io/component: master
   volume:
     replicas: 2
     resizeHook:
@@ -207,9 +234,9 @@ seaweedfs:
     # weed skip startLanceServer and drops the container port and Service port
     # with it.
     lancePort: 0
-    # patches/s3-grpc-tls.patch adds [grpc.s3] to security.toml, which the s3
-    # pods mount by subPath and so never re-read. This annotation changes the
-    # pod template in the release that brings the section, so an upgrade
+    # The chart adds [grpc.s3] to security.toml, which the s3 pods mount by
+    # subPath and so never re-read. This annotation changes the pod
+    # template in the release that brings the section, so an upgrade
     # restarts s3 onto it instead of leaving its gRPC in plaintext. The
     # upstream s3 template carries no checksum of that ConfigMap, and adding
     # one would be another vendored patch for a change made once.
@@ -321,6 +348,12 @@ seaweedfs:
     driverName: "seaweedfs.objectstorage.k8s.io"
     bucketClassName: "seaweedfs"
     region: ""
+    # What the post-install/post-upgrade hook does with identity files no BucketAccess
+    # carries (files/orphan-identities.sh): "delete" removes them, anything
+    # else only reports them. extra/seaweedfs sets it from its
+    # cosi.orphanIdentities value.
+    orphanIdentities:
+      mode: report
     sidecar:
       image: "ghcr.io/cozystack/cozystack/objectstorage-sidecar:v1.6.0@sha256:4d665becd3399c2fe1e8a66e15d14d16e4a5a75395fb0ae65cff46679a8989f1"
   # A bucket lifecycle rule is stored on PUT and acted on only by the

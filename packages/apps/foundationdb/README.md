@@ -107,6 +107,16 @@ securityContext:
 2. Deploy this application package with your desired configuration
 3. The cluster will be automatically provisioned and configured
 
+## Connecting a client
+
+The cluster file is in the `cluster-file` key of the `<release>-config` ConfigMap, also shown on the ConfigMaps tab of the application in the console:
+
+```bash
+kubectl get configmap <release>-config --output jsonpath='{.data.cluster-file}' > fdb.cluster
+```
+
+Point the client at it with `FDB_CLUSTER_FILE=fdb.cluster`. Tenant users with the `use` level and above can read it.
+
 ## Monitoring
 
 This package includes WorkloadMonitor integration for cluster health monitoring and resource tracking. Monitoring can be disabled by setting:
@@ -201,4 +211,11 @@ For Cozystack-specific issues, consult the Cozystack documentation or support ch
 | `securityContext.runAsUser`  | User ID to run the container.              | `int`      | `4059`  |
 | `securityContext.runAsGroup` | Group ID to run the container.             | `int`      | `4059`  |
 | `automaticReplacements`      | Enable automatic pod replacements.         | `bool`     | `true`  |
+
+
+### Scheduling parameters
+
+| Name              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Type     | Value |
+| ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----- |
+| `schedulingClass` | Name of a SchedulingClass CR (cluster-scoped, group cozystack.io) used in place of the tenant's for this application's pods. A pod gets its class when it is created, so running pods keep theirs until they are recreated. Must be the tenant's own class or one listed in the tenant's `allowedSchedulingClasses`. Setting any other value is refused, and the pods of an application whose class is not, or no longer, in that list get the tenant's class. Empty means inherit from the tenant. | `string` | `""`  |
 
